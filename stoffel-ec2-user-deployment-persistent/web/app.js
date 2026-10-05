@@ -114,6 +114,16 @@ async function unlockIdentity() {
   renderRole(voterSlot);
   renderOwnProgress(status);
   setLedger("identity", "done", `Voter ${voterSlot + 1}`);
+
+  if (status.own_input_submitted) {
+    // Returning after already voting (e.g. closed this tab/browser and came back) - no
+    // ballot to show again, just resume waiting for the tally.
+    setNetwork(`Voter ${voterSlot + 1} ready`, "ready");
+    resultProof.textContent = "Your ballot is already sealed - waiting for the other voters";
+    await waitForTallyAndShow();
+    return;
+  }
+
   setNetwork(`Voter ${voterSlot + 1} ready`, "ready");
   voteChoice.disabled = false;
   castButton.disabled = false;
@@ -133,7 +143,12 @@ async function castVote(vote) {
   setLedger("masks", "done", "shares combined");
   terminals[voterSlot].querySelector('[data-role="ballot"]').textContent = "sealed";
   terminals[voterSlot].classList.add("ready");
+}
 
+/** Shared by a fresh vote and a returning, already-submitted voter (see unlockIdentity) -
+ * waits for every voter to have submitted, decrypts the tally, renders it, and clears the
+ * persisted session now that this execution has reached a terminal state for this tab. */
+async function waitForTallyAndShow() {
   setLedger("rendezvous", "active", "waiting for other voters");
   await pollUntilAllSubmitted();
 
@@ -141,7 +156,22 @@ async function castVote(vote) {
   const outputs = await client.getOutputs([I64], { onWaiting: (label) => setNetwork(label) });
   if (outputs[0]?.kind !== "signed_integer") throw new Error("The election returned an unexpected output type");
   setLedger("output", "done", "decrypted in all three tabs");
-  return outputs[0].value;
+
+  resultElement.textContent = outputs[0].value.toString();
+  resultProof.textContent = "All three voters reconstructed the same MPC-computed tally";
+  setNetwork("Tally complete", "ready");
+  castButton.querySelector("span:first-child").textContent = "Tally complete";
+  formNote.textContent = "The individual votes stayed secret-shared throughout. Restart the stack for another election.";
+
+  // The execution has reached a terminal state for this tab (the tally is decrypted) -
+  // bound the persisted session's lifetime to "this election," not forever, matching the
+  // design plan's IndexedDB-mode scoping. Best-effort: a storage error here shouldn't hide
+  // the tally that was already successfully shown above.
+  try {
+    await client.identity.forget(executionId);
+  } catch (cleanupError) {
+    console.error("failed to clear the persisted session after voting", cleanupError);
+  }
 }
 
 async function pollUntilAllSubmitted() {
@@ -174,22 +204,8 @@ form.addEventListener("submit", async (event) => {
   resultElement.textContent = "···";
   resultProof.textContent = "Your vote stays inside this tab";
   try {
-    const tally = await castVote(vote);
-    resultElement.textContent = tally.toString();
-    resultProof.textContent = "All three voters reconstructed the same MPC-computed tally";
-    setNetwork("Tally complete", "ready");
-    castButton.querySelector("span:first-child").textContent = "Tally complete";
-    formNote.textContent = "The individual votes stayed secret-shared throughout. Restart the stack for another election.";
-
-    // The execution has reached a terminal state for this tab (the tally is decrypted) -
-    // bound the persisted session's lifetime to "this election," not forever, matching the
-    // design plan's IndexedDB-mode scoping. Best-effort: a storage error here shouldn't hide
-    // the tally that was already successfully shown above.
-    try {
-      await client.identity.forget(executionId);
-    } catch (cleanupError) {
-      console.error("failed to clear the persisted session after voting", cleanupError);
-    }
+    await castVote(vote);
+    await waitForTallyAndShow();
   } catch (error) {
     console.error(error);
     setNetwork("Tally stopped", "error");
