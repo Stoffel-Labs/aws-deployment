@@ -142,8 +142,8 @@ fi
 # unauthenticated GET, no API key needed for this one call. Soft-fails (skips
 # client-env.sh, same as the old "no endpoints in the response" case) rather than
 # aborting the script - the program run itself already succeeded regardless.
-CONFIG_RESPONSE=$(curl -sf "$WEB_URL/config.json") || {
-    echo "WARNING: could not fetch $WEB_URL/config.json - skipping client-env.sh" >&2
+CONFIG_RESPONSE=$(curl -sf "${WEB_URL%/}/shared/config.json") || {
+    echo "WARNING: could not fetch ${WEB_URL%/}/shared/config.json - skipping client-env.sh" >&2
     CONFIG_RESPONSE=""
 }
 

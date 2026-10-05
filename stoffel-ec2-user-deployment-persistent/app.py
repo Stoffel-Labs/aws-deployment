@@ -452,10 +452,21 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
     def _add_web_deployment(
         self, bucket: s3.Bucket, distribution: cloudfront.Distribution, api_url: str, endpoints: dict,
     ) -> None:
-        # Hosts the voting example's static web/ folder (index.html/start.html
-        # + app.js/start.js/styles.css) - a mirror of
-        # ../../stoffel-browser-examples/examples/voting/web, kept in sync by
-        # hand the same way src/voting/main.stfl mirrors that repo's program.
+        # Hosts the static web/ folder, one directory per browser example
+        # plus what they have in common:
+        #   web/voting/      - index.html/start.html + app.js/start.js/styles.css,
+        #                      a mirror of ../../stoffel-browser-examples/examples/voting/web
+        #   web/calculator/  - the same page pair, ported from
+        #                      examples/calculator/web onto the shared client
+        #   web/shared/      - stoffel-browser-client.js (+ webauthn-session.js,
+        #                      hpke.js), qrcode.js, register.html/register.js,
+        #                      and - generated below, not in web/ - config.json
+        #                      and the WASM pkg/
+        #   web/index.html   - landing page linking both examples (CloudFront's
+        #                      default_root_object)
+        # Both examples share one registration page, so one passkey works for
+        # either. Each example's src/<name>/main.stfl mirrors that repo's
+        # program, kept in sync by hand the same way.
         # The site is fully static: start.js/app.js resolve the coordinator
         # and API endpoints from URL query params or manual operator input
         # (see resolveEndpoints() in app.js), so nothing here needs
@@ -468,7 +479,7 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
         # config.json rides along as a second source in the same deployment:
         # api_url is a deploy-time CloudFormation value (the API Gateway
         # isn't provisioned yet at `cdk synth` time), so it can't be baked
-        # into web/start.html as a literal at synth time the way the rest of
+        # into an example's start.html as a literal at synth time the way the rest of
         # the page is authored - json_data lets CloudFormation resolve it
         # once the API actually exists, same deploy, no separate step. Only
         # the URL rides along, never the API key - that stays an operator-
@@ -480,8 +491,9 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
         # admit_execution.py) - they're public IPs already handed to anyone
         # who ever admits an execution today, not a secret either way.
         #
-        # index.html's app.js needs a fourth thing web/ doesn't have: the
-        # compiled WASM client (`import ... from "./pkg/stoffel_wasm_client.js"`),
+        # shared/stoffel-browser-client.js needs a fourth thing web/ doesn't
+        # have: the compiled WASM client (`import ... from
+        # "./pkg/stoffel_wasm_client.js"`, i.e. shared/pkg/),
         # built from StoffelVM's crates/stoffel-wasm-client - not a static
         # file, so it can't just live under web/ like the rest of the site.
         # Rather than a manually-run-and-copied build artifact (which would
@@ -495,14 +507,14 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
             STOFFEL_VM_DIR,
             bundling=BundlingOptions(
                 image=DockerImage.from_build(STOFFEL_VM_DIR, file="Dockerfile.wasm-client"),
-                command=["bash", "-c", "mkdir -p /asset-output/pkg && cp -r /build/web-pkg/. /asset-output/pkg/"],
+                command=["bash", "-c", "mkdir -p /asset-output/shared/pkg && cp -r /build/web-pkg/. /asset-output/shared/pkg/"],
             ),
         )
         s3_deployment.BucketDeployment(
             self, "WebDeployment",
             sources=[
                 s3_deployment.Source.asset("./web"),
-                s3_deployment.Source.json_data("config.json", {"apiUrl": api_url, "endpoints": endpoints}),
+                s3_deployment.Source.json_data("shared/config.json", {"apiUrl": api_url, "endpoints": endpoints}),
                 wasm_pkg_source,
             ],
             destination_bucket=bucket,

@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#e8edf7" />
+    <title>Start a calculation · Stoffel</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="masthead">
+        <a class="wordmark" href="./index.html" aria-label="Stoffel private calculator">
+          <span class="wordmark-mark" aria-hidden="true">S/5</span>
+          <span>Stoffel private arithmetic</span>
+        </a>
+        <div class="network-state" aria-live="polite">
+          <span class="state-dot" id="state-dot"></span>
+          <span id="network-state">Enter deployment details</span>
+        </div>
+      </header>
+
+      <section class="hero" aria-labelledby="page-title">
+        <div class="hero-copy">
+          <p class="eyebrow">Operator only · admits one execution</p>
+          <h1 id="page-title">Start a new calculation.</h1>
+          <p class="lede">
+            Admits one fresh calculator execution on an already-running AWS mesh
+            (<code>stoffel-ec2-user-deployment-persistent</code>) and hands you a link for the
+            two clients. This page never sees any operand — it only calls the deployment's
+            <code>POST /executions</code> API.
+          </p>
+        </div>
+      </section>
+
+      <section class="workbench">
+        <form class="calculator" id="start-form">
+          <div class="calculator-head">
+            <span>Deployment</span>
+            <span class="range-note">operator credentials</span>
+          </div>
+
+          <label class="text-field">
+            <span>API URL</span>
+            <input id="api-url" type="url" placeholder="https://xxxx.execute-api.region.amazonaws.com/prod" required />
+          </label>
+
+          <label class="text-field">
+            <span>API key</span>
+            <input id="api-key" type="password" autocomplete="off" placeholder="from ./get-api-key" required />
+          </label>
+
+          <button class="compute" id="load-clients-button" type="button">
+            <span>Load registered clients</span>
+          </button>
+
+          <div class="calculator-head">
+            <span>Clients</span>
+            <span class="range-note">one registered identity each, both distinct</span>
+          </div>
+
+          <label class="text-field">
+            <span>Client A · left operand and operation</span>
+            <select id="client-0" required disabled>
+              <option value="">Load registered clients first</option>
+            </select>
+          </label>
+          <label class="text-field">
+            <span>Client B · right operand</span>
+            <select id="client-1" required disabled>
+              <option value="">Load registered clients first</option>
+            </select>
+          </label>
+
+          <button class="compute" id="start-button" type="submit" disabled>
+            <span>Start calculation</span>
+            <span aria-hidden="true">→</span>
+          </button>
+
+          <p class="form-note">
+            Staged once via <code>./upload-program calculator</code> on the deployment; this just
+            admits an execution of it for the two selected clients. Requires the mesh to have
+            browser TLS enabled (<code>./upload-browser-tls-cert</code> + <code>./deploy</code>),
+            and each client to already be registered and materialized
+            (<code>./generate-registration-link</code>, <code>./materialize-registered-clients</code>,
+            <code>./deploy</code>).
+          </p>
+        </form>
+
+        <aside class="result-panel" id="result-panel" hidden>
+          <div class="result-label">Execution</div>
+          <div class="result-proof">
+            <label class="text-field text-field-tight">
+              <span>Execution ID</span>
+              <input id="result-execution-id" type="text" readonly />
+            </label>
+            <button class="compute copy-link" id="copy-execution-id" type="button">
+              <span>Copy</span>
+            </button>
+            <label class="text-field text-field-tight">
+              <span>Send this link to both clients</span>
+              <input id="calc-link" type="text" readonly />
+            </label>
+            <button class="compute copy-link" id="copy-link" type="button">
+              <span>Copy</span>
+            </button>
+            <div class="qr-code-wrap">
+              <span class="qr-code-label">Or scan to open the link</span>
+              <div class="qr-code" id="calc-qr-code" aria-label="QR code for the calculator link"></div>
+            </div>
+          </div>
+        </aside>
+
+        <p class="form-note" id="cancelled-note" hidden>
+          That calculation was cancelled. Pick clients and start a new one whenever you're ready.
+        </p>
+      </section>
+
+      <p class="form-note" id="result-error" role="alert" hidden></p>
+    </main>
+
+    <script src="../shared/qrcode.js"></script>
+    <script type="module" src="./start.js"></script>
+  </body>
+</html>

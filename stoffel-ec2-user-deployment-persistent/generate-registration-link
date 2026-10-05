@@ -72,7 +72,7 @@ echo "Registered client_name: $CLIENT_NAME"
 [ -n "$LABEL" ] && echo "Label: $LABEL"
 echo ""
 echo "Send this one-time link to the person registering (works once):"
-LINK="${WEB_URL%/}/register.html?token=${TOKEN}&api=${API_URL%/}"
+LINK="${WEB_URL%/}/shared/register.html?token=${TOKEN}&api=${API_URL%/}"
 if [ -n "$LABEL" ]; then
     # Passed through so register.js can use it as the passkey's own name/displayName - without
     # this, every passkey created (this site's registration is the only place that name gets

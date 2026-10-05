@@ -71,7 +71,7 @@ async function registerDevice(token, apiUrl, label) {
   const challenge = new Uint8Array(optionsPayload.challenge);
   const credential = await navigator.credentials.create({
     publicKey: {
-      rp: { id: window.location.hostname, name: "Stoffel private voting" },
+      rp: { id: window.location.hostname, name: "Stoffel browser examples" },
       user: { id: userId, name: clientName, displayName },
       challenge,
       pubKeyCredParams: [{ type: "public-key", alg: -7 }], // ES256 / P-256

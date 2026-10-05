@@ -1,7 +1,7 @@
 #!/bin/sh
 # Prints every URL an operator or voter needs for this deployment: the web site and API
 # front doors, plus the coordinator's and every party's browser-TLS endpoint - same host:port
-# as the coordinator_browser/party{i}_browser values in endpoints/config.json and the
+# as the coordinator_browser/party{i}_browser values in shared/config.json and the
 # ?coordinator=/?node0=.. params start.js's voteLinkFor bakes into a vote link, printed here
 # as https:// rather than the wss:// scheme app.js's resolveEndpoints() actually connects
 # with, since both name the same TLS endpoint - wss:// is just the WebSocket-upgrade form of
@@ -35,6 +35,12 @@ if [ -z "$COORD_IP" ] || [ "$COORD_IP" = "None" ]; then
 fi
 
 echo "Web site:    ${WEB_URL:-<not deployed>}"
+if [ -n "$WEB_URL" ] && [ "$WEB_URL" != "None" ]; then
+    WEB_BASE="${WEB_URL%/}"
+    echo "  voting:      ${WEB_BASE}/voting/start.html"
+    echo "  calculator:  ${WEB_BASE}/calculator/start.html"
+    echo "  register:    ${WEB_BASE}/shared/register.html"
+fi
 echo "API:         ${API_URL:-<not deployed>}"
 echo ""
 echo "Browser (https://) endpoints:"

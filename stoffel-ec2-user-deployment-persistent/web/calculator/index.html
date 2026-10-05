@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#e8edf7" />
+    <title>Two-party private arithmetic · Stoffel</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="masthead">
+        <a class="wordmark" href="./index.html" aria-label="Stoffel private calculator">
+          <span class="wordmark-mark" aria-hidden="true">S/5</span>
+          <span>Stoffel private arithmetic</span>
+        </a>
+        <nav class="masthead-nav">
+          <a href="./start.html">Start a new calculation</a>
+        </nav>
+        <div class="network-state" aria-live="polite">
+          <span class="state-dot" id="state-dot"></span>
+          <span id="network-state">Loading WASM</span>
+        </div>
+      </header>
+
+      <section class="hero" aria-labelledby="page-title">
+        <div class="hero-copy">
+          <p class="eyebrow">Two browsers · five parties · no cleartext</p>
+          <h1 id="page-title">Two secrets. One equation.</h1>
+          <p class="lede">
+            Client A supplies the left operand and operation. Client B supplies the right.
+            All three fields are masked; five Stoffel parties return one answer to both tabs.
+          </p>
+        </div>
+
+        <div class="privacy-route" aria-label="Private calculation data route">
+          <div class="client-terminals">
+            <div class="client-terminal" id="terminal-a">
+              <span>Client A · left</span>
+              <strong id="route-a">sealed</strong>
+              <em id="terminal-a-state">waiting</em>
+            </div>
+            <div class="rendezvous-mark" aria-hidden="true">⇄</div>
+            <div class="client-terminal" id="terminal-b">
+              <span>Client B · right</span>
+              <strong id="route-b">sealed</strong>
+              <em id="terminal-b-state">waiting</em>
+            </div>
+          </div>
+          <div class="route-line" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="party-rack" aria-label="Five MPC parties">
+            <span>P1</span><span>P2</span><span>P3</span><span>P4</span><span>P5</span>
+          </div>
+          <p>two masked inputs → two independently encrypted result sets</p>
+        </div>
+      </section>
+
+      <section class="workbench">
+        <form class="calculator" id="calculator">
+          <div class="calculator-head">
+              <span id="client-role">Private input · identity not loaded</span>
+              <span class="range-note">8-bit unsigned</span>
+          </div>
+
+          <label class="identity-import">
+            <span>
+              <strong>Unlock with your device</strong>
+              <small>One passkey prompt authorizes this tab for the whole session - no key file, nothing uploaded. Your registered identity decides whether you are Client A or B. <a href="../shared/register.html">Register</a> first if you haven't already.</small>
+            </span>
+            <button id="unlock-identity" type="button">Unlock with your device</button>
+          </label>
+
+          <div class="expression joint-expression">
+            <label class="own-operand">
+              <span id="operand-label">Your operand</span>
+              <input id="operand" name="operand" type="number" min="0" max="255" value="47" inputmode="numeric" required disabled />
+            </label>
+
+            <fieldset class="operators">
+              <legend>Operation</legend>
+              <label><input type="radio" name="operation" value="0" checked /><span>+</span></label>
+              <label><input type="radio" name="operation" value="1" /><span>−</span></label>
+              <label><input type="radio" name="operation" value="2" /><span>×</span></label>
+              <label><input type="radio" name="operation" value="3" /><span>÷</span></label>
+            </fieldset>
+
+            <div class="peer-operand" aria-live="polite">
+              <span id="peer-label">Other browser</span>
+              <strong>•••</strong>
+              <small id="peer-state">not connected</small>
+            </div>
+          </div>
+
+          <button class="compute" id="compute" type="submit">
+            <span>Seal my operand</span>
+            <span aria-hidden="true">→</span>
+          </button>
+
+          <p class="form-note" id="form-note">
+            Both browsers must contribute once. Client A's operation is selected inside MPC. Division computes floor(A ÷ B).
+          </p>
+        </form>
+
+        <aside class="result-panel" aria-live="polite" aria-atomic="true">
+          <div class="result-label">Shared result · decrypted here</div>
+          <div class="result-value" id="result">—</div>
+          <div class="result-proof" id="result-proof">
+            <span>Waiting for one jointly computed result</span>
+          </div>
+        </aside>
+      </section>
+
+      <section class="ledger" aria-labelledby="ledger-title">
+        <div>
+          <p class="eyebrow">Live protocol ledger</p>
+          <h2 id="ledger-title">What crosses the browser boundary</h2>
+        </div>
+        <ol id="ledger-steps">
+          <li data-step="identity"><span>01</span><strong>Assigned browser role</strong><em>pending</em></li>
+          <li data-step="masks"><span>02</span><strong>Masked local input</strong><em>pending</em></li>
+          <li data-step="rendezvous"><span>03</span><strong>Two-client rendezvous</strong><em>0 / 2</em></li>
+          <li data-step="output"><span>04</span><strong>Encrypted results to both</strong><em>pending</em></li>
+        </ol>
+      </section>
+    </main>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

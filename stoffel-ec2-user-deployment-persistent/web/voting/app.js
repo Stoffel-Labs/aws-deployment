@@ -1,4 +1,4 @@
-import { StoffelBrowserClient } from "./stoffel-browser-client.js";
+import { StoffelBrowserClient } from "../shared/stoffel-browser-client.js";
 
 const DEFAULT_EXECUTION = "0000000000000000000000000000000000000000000000000000000000000001";
 const PARTY_COUNT = 5;

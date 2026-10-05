@@ -336,20 +336,23 @@ export class StoffelBrowserClient {
     return this._signedCall("coordinator", this.coordinator, "browser_execution_status", {});
   }
 
-  /** Reserves `inputIndex`, collects a mask-share quorum from the configured parties, masks
-   * `typedInputs` (via the WASM client's pure field-arithmetic `mask_inputs` - unaffected by
-   * any of the WebAuthn machinery above), and submits them. Mirrors voting/calculator's
-   * existing cast-a-vote flow exactly, just generalized behind this one call. */
+  /** Reserves the `typedInputs.length` consecutive input indices starting at `inputIndex`
+   * (one for voting; calculator's Client A owns two), collects a mask-share quorum from the
+   * configured parties, masks `typedInputs` (via the WASM client's pure field-arithmetic
+   * `mask_inputs` - unaffected by any of the WebAuthn machinery above), and submits them.
+   * Mirrors voting/calculator's existing cast-a-vote flow exactly, just generalized behind
+   * this one call. */
   async submitInputs(inputIndex, typedInputs, { onWaiting } = {}) {
+    const count = typedInputs.length;
     await this.waitForRound("InputMaskReservation", { onWaiting });
     await this._signedCall(
       "coordinator",
       this.coordinator,
       "browser_reserve_mask_indices",
-      [inputIndex],
+      Array.from({ length: count }, (_, offset) => inputIndex + offset),
     );
 
-    const maskResponses = await this._collectMaskShares(inputIndex, { onWaiting });
+    const maskResponses = await this._collectMaskShares(inputIndex, count, { onWaiting });
     const masked = toPlain(
       this.wasmExecution.mask_inputs(BigInt(inputIndex), typedInputs, maskResponses),
     );
@@ -361,7 +364,7 @@ export class StoffelBrowserClient {
     });
   }
 
-  async _collectMaskShares(inputIndex, { onWaiting, timeoutMs = 180_000 } = {}) {
+  async _collectMaskShares(inputIndex, count, { onWaiting, timeoutMs = 180_000 } = {}) {
     const responses = new Map();
     const started = Date.now();
     while (responses.size < this.maskShareQuorum && Date.now() - started < timeoutMs) {
@@ -373,7 +376,7 @@ export class StoffelBrowserClient {
               party.role,
               party.socket,
               "browser_assigned_mask_shares",
-              { start: inputIndex, count: 1 },
+              { start: inputIndex, count },
             );
             if (response) responses.set(index, response);
           } catch (_error) {

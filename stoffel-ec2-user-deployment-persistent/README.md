@@ -124,3 +124,33 @@ export API_KEY=<api-key-value>
 ./wait-for-execution <execution_id>
 ./get-logs <execution_id>
 ```
+
+## Browser Examples (voting, calculator)
+
+The stack also hosts two browser/WASM examples on its CloudFront site
+(`./print-urls` lists the pages):
+
+| Example    | Operator page             | Clients | Program            |
+|------------|---------------------------|---------|--------------------|
+| voting     | `/voting/start.html`      | 3       | `src/voting`       |
+| calculator | `/calculator/start.html`  | 2       | `src/calculator`   |
+
+`web/` has one directory per example plus `web/shared/` for what they have in
+common (browser client library, QR code library, and `/shared/register.html`,
+so one passkey registration works for either). `cdk deploy` also generates
+`shared/config.json` and the WASM client `shared/pkg/` there. `/` is a landing
+page linking both examples.
+Calculator Client A (slot 0) submits the left operand and operation, Client B
+(slot 1) the right operand.
+
+```sh
+./build-programs                        # from the repo root
+./upload-program voting
+./upload-program calculator
+./materialize-registered-clients        # after users registered via ./generate-registration-link
+./upload-ids ../ids
+./deploy
+```
+
+Then open the example's operator page, enter the API key, pick the registered
+clients, and send the resulting link (or QR code) to them.
