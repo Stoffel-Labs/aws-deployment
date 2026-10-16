@@ -1,0 +1,151 @@
+#!/bin/sh
+# Like run-with-clients, but starts the coordinator, then the clients, then
+# the nodes -- instead of nodes-then-clients.
+#
+# run-with-clients starts run-nodes (coordinator + every party, which
+# includes the parties' full Preprocessing round) and only then starts the
+# clients. By the time each client process has spun up, connected to the
+# coordinator and every party server, and reserved its input mask indices,
+# InputMaskReservation can end up dominating the whole run: preprocessing
+# already finished while N client processes were still starting from cold,
+# so the coordinator's InputMaskReservation round sits open waiting for every
+# client to actually show up and reserve.
+#
+# stoffel-run's off-chain coordinator client (see
+# run_avss/hb_offchain_coordinator_client_for_* in
+# StoffelVM/crates/stoffel-vm-runner/src/bin/stoffel-run.rs) connects to the
+# coordinator RPC and calls coord.wait_for_round(Round::Preprocessing), then
+# wait_for_round(Round::InputMaskReservation), *before* it ever needs to
+# reach a party -- it only dials the party RPC servers (--servers) after
+# InputMaskReservation opens and it has reserved its indices via the
+# coordinator. So a client can be started as soon as the coordinator alone is
+# up: it just sits connected, waiting on those rounds, until the parties
+# (started afterwards) actually reach them. Every party's public IP is known
+# up front from CloudFormation (Elastic IPs allocated at `cdk deploy` time)
+# regardless of whether the parties are actually running yet, so
+# client-env.sh already has everything a client needs even before any party
+# has started -- see run-nodes' --coord-only/--parties-only split.
+#
+# This script exploits that ordering:
+#   1. Start the coordinator alone (run-nodes --coord-only, which also polls
+#      the coordinator's RPC port until it's actually accepting connections
+#      -- see wait_port in run-nodes -- since unlike the party-RPC path, the
+#      client's initial connection to the coordinator has no retry logic).
+#   2. Start every client against it; each blocks on Round::Preprocessing
+#      then Round::InputMaskReservation.
+#   3. Only then start the parties (run-nodes --parties-only).
+# Preprocessing then runs while every client is already connected and
+# waiting, so InputMaskReservation only has to wait for the parties' own
+# round transition, not for N client processes to spin up from cold.
+#
+# Usage is otherwise identical to run-with-clients -- see its header for the
+# full option reference (client-index/input-slot layout, --fargate, etc).
+#
+# Usage: ./run-with-clients-first <program.stflb> <N> [--client-input-count <n>] [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>] [--fargate]
+#   e.g. ./run-with-clients-first client_mul.stflb 4 --client-input-count 3 --num-parties 4 --threshold 1
+#   e.g. ./run-with-clients-first client_mul.stflb 4 --fargate
+
+set -e
+
+usage() { echo "Usage: $0 <program.stflb> <N> [--client-input-count <n>] [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>] [--fargate]" >&2; exit 1; }
+
+PROGRAM="${1:?$(usage)}"; shift
+N="${1:?$(usage)}"; shift
+
+CLIENT_INPUT_COUNT=1
+NUM_PARTIES=4
+THRESHOLD=1
+FARGATE=0
+REST_COUNT=$#
+i=0
+while [ "$i" -lt "$REST_COUNT" ]; do
+    case "$1" in
+        --client-input-count) CLIENT_INPUT_COUNT="$2"; shift 2; i=$((i + 2)) ;;
+        --num-parties) NUM_PARTIES="$2"; set -- "$@" "$1" "$2"; shift 2; i=$((i + 2)) ;;
+        --threshold) THRESHOLD="$2"; set -- "$@" "$1" "$2"; shift 2; i=$((i + 2)) ;;
+        --fargate) FARGATE=1; shift; i=$((i + 1)) ;;
+        *) set -- "$@" "$1"; shift; i=$((i + 1)) ;;
+    esac
+done
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+
+if [ "$FARGATE" -eq 1 ]; then
+    RUN_CLIENT="$DIR/run-client-fargate"
+else
+    RUN_CLIENT="$DIR/run-client"
+fi
+
+echo "=== Phase 1/3: starting coordinator only ==="
+"$DIR/run-nodes" "$PROGRAM" --n-input-clients "$N" --client-input-count "$CLIENT_INPUT_COUNT" --coord-only "$@"
+
+if [ "$FARGATE" -eq 1 ]; then
+    # Resolve StoffelClientStack's outputs once here and export them for
+    # every backgrounded run-client-fargate below to inherit, instead of
+    # each of the N clients re-resolving them itself: N concurrent
+    # DescribeStacks bursts (5 calls per client) throttles fast once N
+    # gets into the dozens. Same as run-with-clients.
+    . "$DIR/regions"
+
+    get_output() {
+        aws cloudformation describe-stacks --stack-name "$1" --region "$2" \
+            --query "Stacks[0].Outputs[?OutputKey=='$3'].OutputValue" \
+            --output text
+    }
+
+    CLIENT_STACK="StoffelClientStack"
+    echo "Resolving $CLIENT_STACK outputs once for all $N clients..."
+    STOFFEL_CLIENT_CLUSTER=$(get_output "$CLIENT_STACK" "$COORD_REGION" ClusterName)
+    STOFFEL_CLIENT_TASKDEF=$(get_output "$CLIENT_STACK" "$COORD_REGION" ClientTaskDef)
+    STOFFEL_CLIENT_SG=$(get_output "$CLIENT_STACK" "$COORD_REGION" SecurityGroupId)
+    STOFFEL_CLIENT_SUBNETS=$(get_output "$CLIENT_STACK" "$COORD_REGION" SubnetIds)
+    STOFFEL_CLIENT_LOG_GROUP=$(get_output "$CLIENT_STACK" "$COORD_REGION" LogGroupName)
+
+    if [ -z "$STOFFEL_CLIENT_CLUSTER" ] || [ "$STOFFEL_CLIENT_CLUSTER" = "None" ]; then
+        echo "ERROR: could not resolve $CLIENT_STACK outputs in $COORD_REGION — has it been deployed?" >&2
+        echo "  Deploy it with: cdk deploy StoffelClientStack (or cdk deploy \"Stoffel*\")" >&2
+        exit 1
+    fi
+
+    export STOFFEL_CLIENT_CLUSTER STOFFEL_CLIENT_TASKDEF STOFFEL_CLIENT_SG STOFFEL_CLIENT_SUBNETS STOFFEL_CLIENT_LOG_GROUP
+fi
+
+# RUN_TS comes from run-env.sh, written by the --coord-only run-nodes call
+# above, so this run's client-logs/<RUN_TS>/ shares its timestamp with the
+# same run's logs/<RUN_TS>.txt and profiles/<RUN_TS>/ -- see run-with-clients
+# for the same convention.
+. "$DIR/run-env.sh"
+CLIENT_LOG_DIR="$DIR/client-logs/$RUN_TS"
+mkdir -p "$CLIENT_LOG_DIR"
+echo "Client logs: $CLIENT_LOG_DIR/client<i>.log"
+
+echo "=== Phase 2/3: starting $N clients (each connects now and waits on the coordinator for InputMaskReservation) ==="
+i=0
+while [ "$i" -lt "$N" ]; do
+    if [ "$FARGATE" -eq 1 ]; then
+        # Pass the (repeated value, count) pair rather than a pre-expanded
+        # comma-separated inputs string -- see run-with-clients for why.
+        CLIENT_ARGS="--input-value $i --input-count $CLIENT_INPUT_COUNT --client-index $((i * CLIENT_INPUT_COUNT))"
+    else
+        INPUTS=""
+        j=0
+        while [ "$j" -lt "$CLIENT_INPUT_COUNT" ]; do
+            INPUTS="${INPUTS:+$INPUTS,}$i"
+            j=$((j + 1))
+        done
+        CLIENT_ARGS="$INPUTS $((i * CLIENT_INPUT_COUNT))"
+    fi
+    "$RUN_CLIENT" "$i" $CLIENT_ARGS --num-parties "$NUM_PARTIES" --threshold "$THRESHOLD" --outputs 0 \
+        2>&1 | CLIENT_LOG_FILE="$CLIENT_LOG_DIR/client$i.log" perl -MTime::HiRes=gettimeofday -ne '
+            BEGIN { open($fh, ">", $ENV{CLIENT_LOG_FILE}) or die $!; $fh->autoflush(1); }
+            ($s, $us) = gettimeofday();
+            @t = localtime($s);
+            printf $fh ("%02d:%02d:%02d.%03d %s", $t[2], $t[1], $t[0], $us / 1000, $_);
+            print;
+        ' &
+    echo "Started client $i"
+    i=$((i + 1))
+done
+
+echo "=== Phase 3/3: starting parties (preprocessing runs now, with every client already connected) ==="
+"$DIR/run-nodes" "$PROGRAM" --n-input-clients "$N" --client-input-count "$CLIENT_INPUT_COUNT" --parties-only "$@"

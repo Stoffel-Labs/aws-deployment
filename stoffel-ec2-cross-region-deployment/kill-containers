@@ -1,0 +1,124 @@
+#!/bin/sh
+# Force-remove every docker container (any name — stoffel-run, stoffel-standing,
+# leftovers from old scripts, whatever) on the coordinator instance and every
+# deployed party instance. Useful when a stale container (e.g. a
+# --network host standing coordinator left running by standing-deploy) is
+# still holding a port and blocking a fresh one-off run-nodes/run-with-clients.
+#
+# This touches every deployed party (probed from CloudFormation, same as
+# run-nodes/standing-deploy), not just --num-parties of the last run, since a
+# stale container can be sitting on any instance regardless of how many
+# parties the last run actually used.
+#
+# Usage: ./kill-containers [--coord-only] [--parties-only]
+
+set -e
+
+. "$(dirname "$0")/regions"
+. "$(dirname "$0")/ssm-helpers"
+
+DO_COORD=1
+DO_PARTIES=1
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --coord-only) DO_PARTIES=0; shift ;;
+        --parties-only) DO_COORD=0; shift ;;
+        *) echo "Unknown option: $1" >&2; echo "Usage: $0 [--coord-only] [--parties-only]" >&2; exit 1 ;;
+    esac
+done
+
+KILL_SCRIPT='IDS=$(docker ps -aq); if [ -n "$IDS" ]; then echo "Removing containers:"; docker ps -a; docker rm -f $IDS; else echo "No containers running."; fi'
+
+OUTDIR=$(mktemp -d)
+
+if [ "$DO_COORD" -eq 1 ]; then
+    COORD_INSTANCE=$(get_output "StoffelCoordinatorStack" "$COORD_REGION" InstanceId)
+    if [ -z "$COORD_INSTANCE" ] || [ "$COORD_INSTANCE" = "None" ]; then
+        echo "ERROR: could not resolve StoffelCoordinatorStack InstanceId in $COORD_REGION" >&2
+        exit 1
+    fi
+    SCRIPT=$(mktemp)
+    echo "$KILL_SCRIPT" > "$SCRIPT"
+    echo "Dispatching kill on coordinator ($COORD_REGION / $COORD_INSTANCE)..."
+    COORD_CMD_ID=$(send_ssm "$COORD_REGION" "$COORD_INSTANCE" "$SCRIPT")
+    rm -f "$SCRIPT"
+fi
+
+# --- Determine how many party stacks are actually deployed (same probe as
+# run-nodes/standing-deploy: a contiguous prefix of PARTY_REGIONS). ---
+if [ "$DO_PARTIES" -eq 1 ]; then
+    DEPLOYED_PARTIES=0
+    IDX=0
+    for REGION in $PARTY_REGIONS; do
+        if aws cloudformation describe-stacks --stack-name "StoffelParty${IDX}Stack" --region "$REGION" \
+            >/dev/null 2>&1; then
+            DEPLOYED_PARTIES=$((IDX + 1))
+            IDX=$((IDX + 1))
+        else
+            break
+        fi
+    done
+    if [ "$DEPLOYED_PARTIES" -eq 0 ]; then
+        echo "No StoffelParty*Stack deployments found — skipping parties." >&2
+    else
+        LAST_PARTY=$((DEPLOYED_PARTIES - 1))
+        IDX=0
+        while [ "$IDX" -le "$LAST_PARTY" ]; do
+            REGION=$(party_region "$IDX")
+            INSTANCE=$(get_output "StoffelParty${IDX}Stack" "$REGION" InstanceId)
+            if [ -z "$INSTANCE" ] || [ "$INSTANCE" = "None" ]; then
+                echo "ERROR: could not resolve StoffelParty${IDX}Stack InstanceId in $REGION" >&2
+                exit 1
+            fi
+            eval "PARTY_REGION_$IDX=\$REGION"
+            eval "PARTY_INSTANCE_$IDX=\$INSTANCE"
+            SCRIPT=$(mktemp)
+            echo "$KILL_SCRIPT" > "$SCRIPT"
+            echo "Dispatching kill on party${IDX} ($REGION / $INSTANCE)..."
+            CMD_ID=$(send_ssm "$REGION" "$INSTANCE" "$SCRIPT")
+            rm -f "$SCRIPT"
+            eval "PARTY_CMD_ID_$IDX=\$CMD_ID"
+            IDX=$((IDX + 1))
+        done
+    fi
+fi
+
+FAILED=0
+
+if [ "$DO_COORD" -eq 1 ]; then
+    echo ""
+    echo "--- coordinator ---"
+    if wait_ssm "$COORD_REGION" "$COORD_INSTANCE" "$COORD_CMD_ID" "coordinator kill"; then
+        :
+    else
+        FAILED=1
+    fi
+fi
+
+if [ "$DO_PARTIES" -eq 1 ] && [ "$DEPLOYED_PARTIES" -gt 0 ]; then
+    IDX=0
+    while [ "$IDX" -le "$LAST_PARTY" ]; do
+        eval "REGION=\$PARTY_REGION_$IDX"
+        eval "INSTANCE=\$PARTY_INSTANCE_$IDX"
+        eval "CMD_ID=\$PARTY_CMD_ID_$IDX"
+        echo ""
+        echo "--- party${IDX} ---"
+        if wait_ssm "$REGION" "$INSTANCE" "$CMD_ID" "party${IDX} kill"; then
+            :
+        else
+            FAILED=1
+        fi
+        IDX=$((IDX + 1))
+    done
+fi
+
+rm -rf "$OUTDIR"
+
+if [ "$FAILED" -ne 0 ]; then
+    echo "" >&2
+    echo "One or more instances failed to clean up — see errors above." >&2
+    exit 1
+fi
+
+echo ""
+echo "All targeted instances cleaned up."

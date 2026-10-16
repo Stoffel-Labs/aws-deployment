@@ -1,0 +1,338 @@
+#!/bin/sh
+# (Re)start the persistent standing-node mesh: the off-chain coordinator and
+# every party, each as a long-lived `stoffel-run --standing-node` container
+# that stays up across many executions instead of being replaced per run.
+#
+# This is the ONLY standing-* script that ever touches the containers.
+# standing-upload-program and standing-run never restart anything — a
+# program you upload isn't runnable until you redeploy, because each
+# standing node loads its whole program catalog once at container startup
+# (see StandingProgramCatalog::load in StoffelVM) and never rescans its
+# --program-dir afterward. Re-run this script whenever you:
+#   - want newly-uploaded programs (via standing-upload-program) to become
+#     runnable,
+#   - rotated the ids/ tree,
+#   - published a new StoffelVM/coordinator image (`cdk deploy`), or
+#   - just want a clean mesh.
+#
+# Unlike run-nodes, --num-parties/--threshold are not a per-run choice here:
+# the mesh topology is baked into every node's `--standing-node` invocation
+# at container-start time, so every standing-run afterward is stuck with
+# whatever standing-deploy last used. That's why they're recorded in
+# standing-env.sh instead of being re-specified per run.
+#
+# Usage: ./standing-deploy [--num-parties <n>] [--threshold <t>] [--reservoir-burst-capacity <n>] [--ready-timeout <seconds>]
+set -e
+
+. "$(dirname "$0")/regions"
+. "$(dirname "$0")/ssm-helpers"
+
+NUM_PARTIES=""
+THRESHOLD=1
+RESERVOIR_BURST_CAPACITY=9
+READY_TIMEOUT=300
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --num-parties) NUM_PARTIES="$2"; shift 2 ;;
+        --threshold) THRESHOLD="$2"; shift 2 ;;
+        --reservoir-burst-capacity) RESERVOIR_BURST_CAPACITY="$2"; shift 2 ;;
+        --ready-timeout) READY_TIMEOUT="$2"; shift 2 ;;
+        *) echo "Unknown option: $1" >&2; exit 1 ;;
+    esac
+done
+
+case "$THRESHOLD" in ''|*[!0-9]*) echo "Invalid --threshold: $THRESHOLD" >&2; exit 1 ;; esac
+MIN_PARTIES=$((2 * THRESHOLD + 1))
+
+# --- Determine how many party stacks are actually deployed (same probe as
+# run-nodes: a contiguous prefix of PARTY_REGIONS). ---
+DEPLOYED_PARTIES=0
+IDX=0
+for REGION in $PARTY_REGIONS; do
+    if aws cloudformation describe-stacks --stack-name "StoffelParty${IDX}Stack" --region "$REGION" \
+        >/dev/null 2>&1; then
+        DEPLOYED_PARTIES=$((IDX + 1))
+        IDX=$((IDX + 1))
+    else
+        break
+    fi
+done
+if [ "$DEPLOYED_PARTIES" -eq 0 ]; then
+    echo "ERROR: no StoffelParty*Stack deployments found — has the stack been deployed?" >&2
+    exit 1
+fi
+
+if [ -z "$NUM_PARTIES" ]; then
+    NUM_PARTIES="$DEPLOYED_PARTIES"
+fi
+case "$NUM_PARTIES" in ''|*[!0-9]*) echo "Invalid --num-parties: $NUM_PARTIES" >&2; exit 1 ;; esac
+if [ "$NUM_PARTIES" -lt "$MIN_PARTIES" ] || [ "$NUM_PARTIES" -gt "$DEPLOYED_PARTIES" ]; then
+    echo "Invalid --num-parties: $NUM_PARTIES (must be between $MIN_PARTIES and $DEPLOYED_PARTIES for threshold $THRESHOLD)" >&2
+    exit 1
+fi
+LAST_PARTY=$((NUM_PARTIES - 1))
+
+CONTAINER_NAME="stoffel-standing"
+DEPLOY_ID="$(date +%s)-$$"
+AUTH_TOKEN="${STOFFEL_AUTH_TOKEN:-1}"
+POOL_ID=$(standing_pool_id)
+
+# Every party needs the full roster's public certificates under
+# --party-cert-dir, which stoffel-run's standing loader requires named
+# cert<n>.crt (load_standing_party_public_keys) — but this deployment's ids/
+# tree names them node<n>.crt. node_certs_snippet below re-derives them on
+# the instance instead of re-uploading a second copy to S3.
+node_certs_snippet() {
+    LAST="$1"
+    SNIPPET="mkdir -p /home/ec2-user/standing/party-certs;"
+    I=0
+    while [ "$I" -le "$LAST" ]; do
+        SNIPPET="$SNIPPET cp /home/ec2-user/ids/pub/nodes/node${I}.crt /home/ec2-user/standing/party-certs/cert${I}.crt;"
+        I=$((I + 1))
+    done
+    echo "$SNIPPET"
+}
+
+echo "Deploying standing mesh..."
+echo "  parties:     ${NUM_PARTIES} of ${DEPLOYED_PARTIES}"
+echo "  threshold:   ${THRESHOLD}"
+echo "  pool id:     ${POOL_ID}"
+
+# --- Resolve coordinator + party stack outputs up front (same pattern as
+# run-nodes). ---
+COORD_STACK="StoffelCoordinatorStack"
+COORD_PUBLIC_IP=$(get_output "$COORD_STACK" "$COORD_REGION" PublicIp)
+COORD_INSTANCE=$(get_output "$COORD_STACK" "$COORD_REGION" InstanceId)
+COORD_IMAGE=$(get_output "$COORD_STACK" "$COORD_REGION" ImageUri)
+COORD_LOG_GROUP=$(get_output "$COORD_STACK" "$COORD_REGION" LogGroupName)
+BUCKET=$(get_output "$COORD_STACK" "$COORD_REGION" ProgramsBucketName)
+if [ -z "$BUCKET" ] || [ "$BUCKET" = "None" ]; then
+    echo "ERROR: could not resolve StoffelCoordinatorStack outputs in $COORD_REGION — has it been deployed?" >&2
+    exit 1
+fi
+
+NODE_CERTS=""
+IDX=0
+while [ "$IDX" -le "$LAST_PARTY" ]; do
+    REGION=$(party_region "$IDX")
+    STACK="StoffelParty${IDX}Stack"
+    eval "REGION_$IDX=\$REGION"
+    eval "PUBLIC_IP_$IDX=\$(get_output \"\$STACK\" \"\$REGION\" PublicIp)"
+    eval "INSTANCE_$IDX=\$(get_output \"\$STACK\" \"\$REGION\" InstanceId)"
+    eval "IMAGE_$IDX=\$(get_output \"\$STACK\" \"\$REGION\" ImageUri)"
+    eval "LOG_GROUP_$IDX=\$(get_output \"\$STACK\" \"\$REGION\" LogGroupName)"
+    eval "CHECK=\$PUBLIC_IP_$IDX"
+    if [ -z "$CHECK" ] || [ "$CHECK" = "None" ]; then
+        echo "ERROR: could not resolve $STACK outputs in $REGION — has it been deployed?" >&2
+        exit 1
+    fi
+    # Coordinator only mounts /home/ec2-user/ids (as /app/ids), not the
+    # party-only /home/ec2-user/standing tree, so --initial-mpc-nodes uses
+    # the original node<n>.crt naming — the cert<n>.crt rename is only for
+    # each standing node's own --party-cert-dir roster lookup.
+    NODE_CERTS="${NODE_CERTS:+$NODE_CERTS,}/app/ids/pub/nodes/node${IDX}.crt"
+    IDX=$((IDX + 1))
+done
+PARTY0_PUBLIC_IP="$PUBLIC_IP_0"
+
+# build_coord_script <region> <log-group> <stream> <image> <bucket> <auth-token> <container> <n> <t> <node-certs> <ready-timeout>
+build_coord_script() {
+    python3 -c "
+import sys
+(region, log_group, stream, image, bucket, auth_token, container, n, t, node_certs, ready_timeout) = sys.argv[1:12]
+registry = image.split('/')[0]
+run_coord_args = (
+    '--addr 0.0.0.0 '
+    f'--server-cert /app/ids/pub/coord.crt --server-key /app/ids/priv/coord.der '
+    f'--n {n} --t {t} '
+    f'--initial-mpc-nodes {node_certs}'
+)
+lines = [
+    'set -e',
+    f'aws ecr get-login-password --region {region} | docker login --username AWS --password-stdin {registry}',
+    'mkdir -p /home/ec2-user/ids',
+    f'aws s3 cp --recursive s3://{bucket}/ids/ /home/ec2-user/ids/',
+    f'docker pull {image}',
+    f'docker rm -f {container} >/dev/null 2>&1 || true',
+    f'docker run -d --name {container} --network host --restart unless-stopped --log-driver awslogs '
+    f'--log-opt awslogs-region={region} --log-opt awslogs-group={log_group} --log-opt awslogs-stream={stream} '
+    f'-v /home/ec2-user/ids:/app/ids:ro '
+    f'-e STOFFEL_AUTH_TOKEN=\"{auth_token}\" '
+    f'--entrypoint /app/run-coord {image} {run_coord_args}',
+    'DEADLINE=\$((\$(date +%s) + ' + ready_timeout + '))',
+    'while :; do',
+    f'  if docker logs {container} 2>&1 | grep -q \"Listening on\"; then echo \"{container} ready\"; break; fi',
+    f'  if ! docker ps -q -f name={container} | grep -q .; then',
+    f'    echo \"ERROR: {container} exited during startup\" >&2; docker logs {container} 2>&1 | tail -n 100 >&2; exit 1',
+    '  fi',
+    '  if [ \"\$(date +%s)\" -ge \"\$DEADLINE\" ]; then',
+    f'    echo \"ERROR: {container} did not report ready within {ready_timeout}s\" >&2; docker logs {container} 2>&1 | tail -n 100 >&2; exit 1',
+    '  fi',
+    '  sleep 2',
+    'done',
+]
+print('\n'.join(lines))
+" "$@"
+}
+
+echo "Starting coordinator in $COORD_REGION..."
+COORD_SCRIPT=$(mktemp)
+build_coord_script "$COORD_REGION" "$COORD_LOG_GROUP" "coordinator/$DEPLOY_ID" "$COORD_IMAGE" "$BUCKET" "$AUTH_TOKEN" \
+    "$CONTAINER_NAME" "$NUM_PARTIES" "$THRESHOLD" "$NODE_CERTS" "$READY_TIMEOUT" > "$COORD_SCRIPT"
+COORD_CMD_ID=$(send_ssm "$COORD_REGION" "$COORD_INSTANCE" "$COORD_SCRIPT")
+rm -f "$COORD_SCRIPT"
+wait_ssm "$COORD_REGION" "$COORD_INSTANCE" "$COORD_CMD_ID" "coordinator" >/dev/null
+echo "  ready"
+
+# build_party_script <party-id> <bind-port> <rpc-port> <bucket> <node-certs-snippet> \
+#   <n> <t> <coord-addr> <bootstrap-addr-or-empty> <advertise-ip> <pool-id> \
+#   <reservoir-burst-capacity> <region> <log-group> <stream> <image> <auth-token> <container> <ready-timeout>
+build_party_script() {
+    python3 -c "
+import sys
+(party_id, bind_port, rpc_port, bucket, certs_snippet, n, t, coord_addr, bootstrap_addr,
+ advertise_ip, pool_id, burst, region, log_group, stream, image, auth_token, container, ready_timeout) = sys.argv[1:20]
+
+leader_args = '--leader' if party_id == '0' else ''
+bootstrap_args = f'--bootstrap {bootstrap_addr}' if bootstrap_addr else ''
+advertise_addr = f'{advertise_ip}:{int(bind_port) + 1000}' if party_id == '0' else f'{advertise_ip}:{bind_port}'
+
+run_args = (
+    '--standing-node '
+    '--control-dir /home/ec2-user/standing/control '
+    '--program-dir /home/ec2-user/standing/programs '
+    '--client-cert-dir /app/ids/pub/clients '
+    '--party-cert-dir /home/ec2-user/standing/party-certs '
+    f'--reservoir-burst-capacity {burst} '
+    f'--pool-id {pool_id} '
+    f'--off-chain-coord {coord_addr} '
+    f'--rpc-bind 0.0.0.0:{rpc_port} '
+    f'{leader_args} {bootstrap_args} '
+    f'--party-id {party_id} '
+    f'--bind 0.0.0.0:{bind_port} '
+    f'--advertise {advertise_addr} '
+    f'--n-parties {n} --threshold {t} '
+    f'--cert /app/ids/pub/nodes/node{party_id}.crt --key /app/ids/priv/nodes/node{party_id}.der '
+    '--preproc-store /home/ec2-user/standing/preproc '
+    '--local-store /home/ec2-user/standing/local/vm.redb'
+)
+
+registry = image.split('/')[0]
+lines = [
+    'set -e',
+    f'aws ecr get-login-password --region {region} | docker login --username AWS --password-stdin {registry}',
+    'mkdir -p /home/ec2-user/standing/programs /home/ec2-user/standing/preproc /home/ec2-user/standing/local /home/ec2-user/standing/control',
+    'mkdir -p /home/ec2-user/ids',
+    f'aws s3 cp --recursive s3://{bucket}/ids/ /home/ec2-user/ids/',
+    certs_snippet,
+    f'aws s3 sync s3://{bucket}/standing-programs/ /home/ec2-user/standing/programs/',
+    f'docker pull {image}',
+    f'docker rm -f {container} >/dev/null 2>&1 || true',
+    f'docker run -d --name {container} --network host --restart unless-stopped --log-driver awslogs '
+    f'--log-opt awslogs-region={region} --log-opt awslogs-group={log_group} --log-opt awslogs-stream={stream} '
+    f'-v /home/ec2-user/standing:/home/ec2-user/standing '
+    f'-v /home/ec2-user/ids:/app/ids:ro '
+    f'-e STOFFEL_AUTH_TOKEN=\"{auth_token}\" -e RUST_LOG=info -e RUST_BACKTRACE=1 '
+    f'--entrypoint /app/stoffel-run {image} {run_args}',
+    'DEADLINE=\$((\$(date +%s) + ' + ready_timeout + '))',
+    'while :; do',
+    f'  if docker logs {container} 2>&1 | grep -q \"standing node ready:\"; then echo \"{container} ready\"; break; fi',
+    f'  if ! docker ps -q -f name={container} | grep -q .; then',
+    f'    echo \"ERROR: {container} exited during startup\" >&2; docker logs {container} 2>&1 | tail -n 150 >&2; exit 1',
+    '  fi',
+    '  if [ \"\$(date +%s)\" -ge \"\$DEADLINE\" ]; then',
+    f'    echo \"ERROR: {container} did not report ready within {ready_timeout}s\" >&2; docker logs {container} 2>&1 | tail -n 150 >&2; exit 1',
+    '  fi',
+    '  sleep 2',
+    'done',
+]
+print('\n'.join(lines))
+" "$@"
+}
+
+COORD_ADDR="${COORD_PUBLIC_IP}:31415"
+BOOTSTRAP_ADDR="${PARTY0_PUBLIC_IP}:9000"
+
+# party0 is the leader/bootnode: its own "standing node ready:" line is
+# printed only after register_and_wait_for_session() returns, which the
+# bootnode holds off on until ALL n parties have registered with it (see
+# StoffelVM's discovery/bootnode.rs "Mesh ready" gate). So party0 must never
+# be launched-then-waited-on in isolation before parties 1..N exist — it
+# would block forever waiting for registrations from parties that haven't
+# been started yet. Every party's container is launched first, and only
+# then do we wait on all of them together.
+echo "Starting party0 in $(party_region 0)..."
+PARTY0_SCRIPT=$(mktemp)
+build_party_script "0" "9000" "16180" "$BUCKET" "$(node_certs_snippet "$LAST_PARTY")" \
+    "$NUM_PARTIES" "$THRESHOLD" "$COORD_ADDR" "" "$PARTY0_PUBLIC_IP" "$POOL_ID" "$RESERVOIR_BURST_CAPACITY" \
+    "$REGION_0" "$LOG_GROUP_0" "party0/$DEPLOY_ID" "$IMAGE_0" "$AUTH_TOKEN" "$CONTAINER_NAME" "$READY_TIMEOUT" \
+    > "$PARTY0_SCRIPT"
+CMD_ID_0=$(send_ssm "$REGION_0" "$INSTANCE_0" "$PARTY0_SCRIPT")
+rm -f "$PARTY0_SCRIPT"
+echo "  party0 ($REGION_0) command: $CMD_ID_0"
+
+if [ "$LAST_PARTY" -ge 1 ]; then
+    echo "Starting parties 1-${LAST_PARTY} (one per region)..."
+    IDX=1
+    while [ "$IDX" -le "$LAST_PARTY" ]; do
+        eval "REGION=\$REGION_$IDX"
+        eval "INSTANCE=\$INSTANCE_$IDX"
+        eval "IMAGE=\$IMAGE_$IDX"
+        eval "LOG_GROUP=\$LOG_GROUP_$IDX"
+        eval "PARTY_PUBLIC_IP=\$PUBLIC_IP_$IDX"
+        BIND_PORT=$((9000 + IDX))
+        RPC_PORT=$((16180 + IDX))
+        SCRIPT=$(mktemp)
+        build_party_script "$IDX" "$BIND_PORT" "$RPC_PORT" "$BUCKET" "$(node_certs_snippet "$LAST_PARTY")" \
+            "$NUM_PARTIES" "$THRESHOLD" "$COORD_ADDR" "$BOOTSTRAP_ADDR" "$PARTY_PUBLIC_IP" "$POOL_ID" "$RESERVOIR_BURST_CAPACITY" \
+            "$REGION" "$LOG_GROUP" "party${IDX}/$DEPLOY_ID" "$IMAGE" "$AUTH_TOKEN" "$CONTAINER_NAME" "$READY_TIMEOUT" \
+            > "$SCRIPT"
+        CMD_ID=$(send_ssm "$REGION" "$INSTANCE" "$SCRIPT")
+        rm -f "$SCRIPT"
+        eval "CMD_ID_$IDX=\$CMD_ID"
+        echo "  party${IDX} ($REGION) command: $CMD_ID"
+        IDX=$((IDX + 1))
+    done
+fi
+
+echo "  Waiting for parties 0-${LAST_PARTY} to report ready..."
+IDX=0
+while [ "$IDX" -le "$LAST_PARTY" ]; do
+    eval "REGION=\$REGION_$IDX"
+    eval "INSTANCE=\$INSTANCE_$IDX"
+    eval "CMD_ID=\$CMD_ID_$IDX"
+    wait_ssm "$REGION" "$INSTANCE" "$CMD_ID" "party${IDX}" >/dev/null
+    echo "  party${IDX} ready"
+    IDX=$((IDX + 1))
+done
+
+# --- standing-env.sh: read by standing-run/standing-upload-program/standing-cancel
+# so they never need to re-resolve CFN outputs, and so the topology this mesh
+# was actually deployed with can't silently drift out of sync with what a run
+# assumes. ---
+{
+    echo "#!/bin/sh"
+    echo "NUM_PARTIES=$NUM_PARTIES"
+    echo "THRESHOLD=$THRESHOLD"
+    echo "POOL_ID=$POOL_ID"
+    echo "BUCKET=$BUCKET"
+    echo "COORD_REGION=$COORD_REGION"
+    echo "COORD_PUBLIC_IP=$COORD_PUBLIC_IP"
+    IDX=0
+    while [ "$IDX" -le "$LAST_PARTY" ]; do
+        eval "IP=\$PUBLIC_IP_$IDX"
+        eval "REGION=\$REGION_$IDX"
+        eval "INSTANCE=\$INSTANCE_$IDX"
+        echo "PARTY${IDX}_PUBLIC_IP=$IP"
+        echo "PARTY${IDX}_REGION=$REGION"
+        echo "PARTY${IDX}_INSTANCE=$INSTANCE"
+        IDX=$((IDX + 1))
+    done
+} > standing-env.sh
+
+echo ""
+echo "Standing mesh is up: coordinator + ${NUM_PARTIES} parties, all persistent."
+echo "Wrote standing-env.sh."
+echo "Upload programs with ./standing-upload-program, then start executions with ./standing-run — neither"
+echo "one touches these containers. Re-run ./standing-deploy only when you need the mesh itself to restart."

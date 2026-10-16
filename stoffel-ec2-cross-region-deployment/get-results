@@ -9,10 +9,26 @@ usage() {
     echo "  Row/column 0 is the coordinator, row/column i+1 is" >&2
     echo "  node i. (default log-env-file: log-env.sh, default output: ping-matrix.csv)" >&2
     echo "" >&2
-    echo "  In addition, pulls every node's BENCH_PP_SECS/BENCH_EXEC_SECS lines" >&2
+    echo "  In addition, pulls every node's PP_SECS/EXEC_SECS lines" >&2
     echo "  (already present in the same logs, since every node prints its" >&2
     echo "  benchmark lines before exiting, same as the ping lines) and reports" >&2
     echo "  min/max/average preprocessing and execution time across nodes." >&2
+    echo "" >&2
+    echo "  Also reports the duration of each run stage (Preprocessing," >&2
+    echo "  InputMaskReservation, InputCollection, MPCExecution," >&2
+    echo "  OutputDistribution), computed from the coordinator's BENCH_ROUND" >&2
+    echo "  timestamps." >&2
+    echo "" >&2
+    echo "  Also fetches each node's/coordinator's bpftrace profile (written by" >&2
+    echo "  run-nodes' bpftrace_snippet to /home/ec2-user/profiles on the" >&2
+    echo "  instance) into profiles/<RUN_TS>/<name>.bpftrace.txt, RUN_TS being" >&2
+    echo "  this run's timestamp from run-env.sh (written by ./run-nodes) -- the" >&2
+    echo "  same RUN_TS names that run's client-logs/<RUN_TS>/ and logs/<RUN_TS>.txt." >&2
+    echo "" >&2
+    echo "  If that run used --input-path-profile, also fetches each party's" >&2
+    echo "  per-phase client-input-path breakdown into" >&2
+    echo "  profiles/<RUN_TS>/<name>-input-path.txt -- summarize with" >&2
+    echo "  StoffelVM/scripts/summarize-stoffel-input-path.awk. No-op otherwise." >&2
     exit 1
 }
 
@@ -26,6 +42,15 @@ OUT_CSV="${2:-ping-matrix.csv}"
 
 [ -n "$COORD_LOG_GROUP" ] || { echo "ERROR: COORD_LOG_GROUP not set in $LOG_ENV" >&2; exit 1; }
 [ -n "$COORD_INSTANCE" ] || { echo "ERROR: COORD_INSTANCE not set in $LOG_ENV" >&2; exit 1; }
+
+# RUN_TS (written by run-nodes into run-env.sh) names the profiles/<RUN_TS>/
+# directory this invocation fetches bpftrace profiles into, so it lines up
+# with that same run's client-logs/<RUN_TS>/ and logs/<RUN_TS>.txt (the
+# latter written on the *next* run-nodes invocation). Falls back to "now" if
+# run-env.sh is missing, so this still works against an older deployment.
+RUN_TS_FILE="$(dirname "$0")/run-env.sh"
+[ -f "$RUN_TS_FILE" ] && . "$RUN_TS_FILE"
+RUN_TS="${RUN_TS:-$(date -u +%Y-%m-%dT%H-%M-%SZ)}"
 
 CONTAINER_NAME="stoffel-run"
 
@@ -96,6 +121,136 @@ for PID in $WAIT_PIDS; do
     wait "$PID"
 done
 
+mkdir -p "profiles/$RUN_TS"
+
+# ssm_run <region> <instance> <command> — sends <command> via SSM
+# AWS-RunShellScript, blocks until it completes, and prints its
+# StandardOutputContent on stdout. Returns non-zero (after warning on
+# stderr) if the command fails or times out. Factored out of fetch_profile
+# below because pulling a profile now takes several round trips (see
+# there), not because wait_for_container above also inlines this same
+# send/poll pattern — that one's left as-is to keep this change minimal.
+ssm_run() {
+    REGION="$1"; INSTANCE="$2"; CMD="$3"
+    PARAMS_FILE=$(mktemp)
+    python3 -c "
+import json, sys
+print(json.dumps({
+    'DocumentName': 'AWS-RunShellScript',
+    'InstanceIds': [sys.argv[2]],
+    'Parameters': {'commands': [sys.argv[1]]},
+}))
+" "$CMD" "$INSTANCE" > "$PARAMS_FILE"
+    CMD_ID=$(aws ssm send-command --region "$REGION" --cli-input-json "file://$PARAMS_FILE" \
+        --query 'Command.CommandId' --output text)
+    rm -f "$PARAMS_FILE"
+
+    ELAPSED=0
+    while :; do
+        STATUS=$(aws ssm get-command-invocation --region "$REGION" --command-id "$CMD_ID" --instance-id "$INSTANCE" \
+            --query 'Status' --output text 2>/dev/null || echo "Pending")
+        case "$STATUS" in
+            Success)
+                aws ssm get-command-invocation --region "$REGION" --command-id "$CMD_ID" --instance-id "$INSTANCE" \
+                    --query 'StandardOutputContent' --output text
+                return 0
+                ;;
+            Cancelled|TimedOut|Failed|Cancelling)
+                echo "WARNING: SSM command failed on $INSTANCE ($REGION): $STATUS" >&2
+                return 1
+                ;;
+        esac
+        if [ "$ELAPSED" -ge 60 ]; then
+            echo "WARNING: SSM command timed out on $INSTANCE ($REGION)" >&2
+            return 1
+        fi
+        sleep 3
+        ELAPSED=$((ELAPSED + 3))
+    done
+}
+
+# fetch_profile <label> <region> <instance> [suffix] — pulls
+# /home/ec2-user/profiles/<label><suffix> off the instance (the file
+# run-nodes' bpftrace_snippet, or its stoffel-input-path.bt counterpart for
+# --input-path-profile runs, wrote it to, on the host's disk rather
+# than inside the container, so it survives even the abrupt `docker rm -f`
+# the coordinator's container gets on every subsequent run-nodes
+# invocation) and saves it locally as profiles/$RUN_TS/<label><suffix>.
+# suffix defaults to .bpftrace.txt (profile.bt's output).
+#
+# SSM's StandardOutputContent is capped at 24,000 bytes, and profile.bt's
+# maps are never cleared between its 20s flushes (see that file), so a
+# plain `cat` over SSM silently truncates any run long enough to produce
+# more than one or two flushes worth of stacks. Instead: gzip+base64 the
+# file once into a stable remote temp file (gzip because this text
+# compresses well — lots of repeated symbol names and histogram bars —
+# which usually gets everything into a single chunk anyway), then read
+# that back CHUNK_SIZE bytes at a time across as many SSM round trips as
+# needed, decoding locally.
+#
+# Best-effort throughout: an empty/missing file (bpftrace unavailable, an
+# older cached image without it, or --input-path-profile simply not
+# set for this run) just skips silently, same spirit as wait_for_container
+# above.
+CHUNK_SIZE=20000
+
+fetch_profile() {
+    LABEL="$1"; REGION="$2"; INSTANCE="$3"; SUFFIX="${4:-.bpftrace.txt}"
+    REMOTE="/home/ec2-user/profiles/${LABEL}${SUFFIX}"
+    B64_TMP="/tmp/${LABEL}${SUFFIX}.b64"
+
+    LEN=$(ssm_run "$REGION" "$INSTANCE" \
+        "gzip -c '$REMOTE' 2>/dev/null | base64 -w0 > '$B64_TMP'; wc -c < '$B64_TMP'") || return 0
+    LEN=$(printf '%s' "$LEN" | tr -d '[:space:]')
+    case "$LEN" in ''|0) return 0 ;; esac
+
+    B64_OUT=$(mktemp)
+    OFFSET=1
+    while [ "$OFFSET" -le "$LEN" ]; do
+        END=$((OFFSET + CHUNK_SIZE - 1))
+        CHUNK=$(ssm_run "$REGION" "$INSTANCE" \
+            "printf '%s' \"\$(cut -c${OFFSET}-${END} '$B64_TMP')\"") || {
+                echo "WARNING: could not fetch bpftrace profile for ${LABEL}${SUFFIX} ($INSTANCE / $REGION)" >&2
+                rm -f "$B64_OUT"
+                return 0
+            }
+        printf '%s' "$CHUNK" >> "$B64_OUT"
+        OFFSET=$((END + 1))
+    done
+    ssm_run "$REGION" "$INSTANCE" "rm -f '$B64_TMP'" >/dev/null 2>&1 || true
+
+    # `base64 -d <file>` (positional arg) isn't portable: BSD/macOS base64
+    # rejects it and wants `-i file` or stdin, GNU base64 accepts either —
+    # stdin redirection works on both.
+    base64 -d < "$B64_OUT" 2>/dev/null | gunzip > "profiles/$RUN_TS/${LABEL}${SUFFIX}" 2>/dev/null
+    rm -f "$B64_OUT"
+    [ -s "profiles/$RUN_TS/${LABEL}${SUFFIX}" ] || rm -f "profiles/$RUN_TS/${LABEL}${SUFFIX}"
+    return 0
+}
+
+echo "Fetching bpftrace profiles..."
+PROFILE_PIDS=""
+fetch_profile "coord" "$COORD_REGION" "$COORD_INSTANCE" &
+PROFILE_PIDS="$PROFILE_PIDS $!"
+IDX=0
+while [ "$IDX" -le 9 ]; do
+    eval "INSTANCE=\$PARTY${IDX}_INSTANCE"
+    if [ -n "$INSTANCE" ]; then
+        eval "REGION=\$PARTY${IDX}_REGION"
+        fetch_profile "node${IDX}" "$REGION" "$INSTANCE" &
+        PROFILE_PIDS="$PROFILE_PIDS $!"
+        # Only present when the run used --input-path-profile (see
+        # run-nodes); a no-op fetch otherwise, same as fetch_profile above
+        # against an older image without profile.bt.
+        fetch_profile "node${IDX}" "$REGION" "$INSTANCE" "-input-path.txt" &
+        PROFILE_PIDS="$PROFILE_PIDS $!"
+    fi
+    IDX=$((IDX + 1))
+done
+for PID in $PROFILE_PIDS; do
+    wait "$PID"
+done
+
 RAW=$(mktemp)
 trap 'rm -f "$RAW"' EXIT
 
@@ -115,14 +270,22 @@ fetch_stream() {
             PAGE=$(aws logs get-log-events --region "$REGION" --log-group-name "$LOG_GROUP" --log-stream-name "$STREAM" \
                 --start-from-head --limit 10000 --next-token "$TOKEN" --output json)
         fi
-        echo "$PAGE" | python3 -c "
+        # printf, not echo: /bin/sh's echo (bash in POSIX mode on macOS)
+        # interprets backslash escapes by default, which mangles backslashes
+        # already present in the JSON (e.g. escaped quotes inside a node's
+        # panic message) before python ever sees it.
+        printf '%s\n' "$PAGE" | python3 -c "
 import json, sys
-data = json.load(sys.stdin)
+# strict=False: CloudWatch stores raw ANSI escape codes (from colored node
+# logs) verbatim, and the AWS CLI's JSON output doesn't escape them, so the
+# message field can contain literal control characters that strict JSON
+# forbids.
+data = json.load(sys.stdin, strict=False)
 for e in data['events']:
     print('$LABEL\t' + e['message'])
 " >> "$RAW"
-        NEXT=$(echo "$PAGE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('nextForwardToken',''))")
-        COUNT=$(echo "$PAGE" | python3 -c "import json,sys; print(len(json.load(sys.stdin)['events']))")
+        NEXT=$(printf '%s\n' "$PAGE" | python3 -c "import json,sys; print(json.load(sys.stdin, strict=False).get('nextForwardToken',''))")
+        COUNT=$(printf '%s\n' "$PAGE" | python3 -c "import json,sys; print(len(json.load(sys.stdin, strict=False)['events']))")
         [ "$COUNT" = "0" ] && break
         [ "$NEXT" = "$TOKEN" ] && break
         TOKEN="$NEXT"
@@ -198,28 +361,55 @@ def cell(i, j):
     rtt = rtts.get((entities[i], entities[j]))
     return f'{rtt:.3f}' if rtt is not None else ''
 
-# BENCH_PP_SECS/BENCH_EXEC_SECS are each printed once per node, right before
-# the container exits (see stoffel-run.rs), same as the ping lines — so
-# they're already in the log lines fetched above, no extra AWS calls needed.
-# A node can log more than one of either line (e.g. avss vs standard-backend
-# code paths); take the last one, same as run-exp's 'events[-1]' approach.
+# PP_SECS/EXEC_SECS are printed per node, right before the container exits
+# (see stoffel-run.rs), same as the ping lines — so they're already in the
+# log lines fetched above, no extra AWS calls needed. A node can log more
+# than one of either line (e.g. multiple preprocessing/execution rounds);
+# take the last one.
 pp_secs = {}
 exec_secs = {}
 for source, message in entries:
     if not re.fullmatch(r'node\d+', source):
         continue
-    m = re.search(r'BENCH_PP_SECS: (\S+)', message)
+    m = re.search(r'MPC preprocessing complete! PP_SECS: (\S+)', message)
     if m:
         try:
             pp_secs[source] = float(m.group(1))
         except ValueError:
             pass
-    m = re.search(r'BENCH_EXEC_SECS: (\S+)', message)
+    m = re.search(r'online VM execution complete! EXEC_SECS: (\S+)', message)
     if m:
         try:
             exec_secs[source] = float(m.group(1))
         except ValueError:
             pass
+
+# The coordinator prints one BENCH_ROUND line per stage of the run, each
+# tagged with a millisecond epoch timestamp (see off_chain.rs). Same
+# fixed stage order used by the sibling run-exp scripts; a stage's
+# duration is the gap between its timestamp and the next stage's. If a
+# stage name appears more than once (e.g. a retried run), take its last
+# occurrence, same as pp_secs/exec_secs above.
+ROUND_NAMES = ['Preprocessing', 'InputMaskReservation', 'InputCollection',
+               'MPCExecution', 'OutputDistribution', 'ProgramFinished']
+round_ts = {}
+for source, message in entries:
+    if source != 'coord':
+        continue
+    m = re.search(r'BENCH_ROUND: (\w+) ts=(\d+)', message)
+    if m and m.group(1) in ROUND_NAMES:
+        round_ts[m.group(1)] = int(m.group(2))
+
+# Only stages that actually logged a timestamp participate; a duration is
+# the gap between a present stage and the *next present* stage (not
+# necessarily its immediate neighbor in ROUND_NAMES), so missing stages in
+# the middle don't blank out every duration around them. When a stage is
+# skipped this way, the duration attributed to the stage before it also
+# covers whatever time the skipped stage(s) took.
+present_names = [name for name in ROUND_NAMES if name in round_ts]
+round_durations = {}
+for name, next_name in zip(present_names, present_names[1:]):
+    round_durations[name] = (round_ts[next_name] - round_ts[name]) / 1000.0
 
 with open(sys.argv[1], 'w', newline='') as f:
     writer = csv.writer(f)
@@ -252,14 +442,23 @@ with open(sys.argv[1], 'w', newline='') as f:
                       f'{max(exec_values):.3f}' if exec_values else '',
                       f'{sum(exec_values) / len(exec_values):.3f}' if exec_values else ''])
 
+    writer.writerow([])
+    writer.writerow(['round', 'duration_secs'])
+    for name in ROUND_NAMES[:-1]:
+        writer.writerow([name, f'{round_durations[name]:.3f}' if name in round_durations else ''])
+
 print(f'Wrote {len(entities)}x{len(entities)} RTT matrix and {len(node_indices)}-node benchmark stats to {sys.argv[1]}')
 
 missing_pp = [f'node{i}' for i in node_indices if f'node{i}' not in pp_secs]
 missing_exec = [f'node{i}' for i in node_indices if f'node{i}' not in exec_secs]
 if missing_pp:
-    print(f'WARNING: no BENCH_PP_SECS found for: {\", \".join(missing_pp)}', file=sys.stderr)
+    print(f'WARNING: no PP_SECS found for: {\", \".join(missing_pp)}', file=sys.stderr)
 if missing_exec:
-    print(f'WARNING: no BENCH_EXEC_SECS found for: {\", \".join(missing_exec)}', file=sys.stderr)
+    print(f'WARNING: no EXEC_SECS found for: {\", \".join(missing_exec)}', file=sys.stderr)
+
+missing_rounds = [name for name in ROUND_NAMES if name not in round_ts]
+if missing_rounds:
+    print(f'WARNING: no BENCH_ROUND timestamp found for: {\", \".join(missing_rounds)}', file=sys.stderr)
 
 print('')
 print('RTT across nodes:')
@@ -268,15 +467,32 @@ if values:
 else:
     print('  no RTT values found')
 
-print('Preprocessing time (BENCH_PP_SECS) across nodes:')
+print('Preprocessing time (PP_SECS) across nodes:')
 if pp_values:
     print(f'  min: {min(pp_values):.3f}s  max: {max(pp_values):.3f}s  avg: {sum(pp_values) / len(pp_values):.3f}s  (n={len(pp_values)})')
 else:
-    print('  no BENCH_PP_SECS values found')
+    print('  no PP_SECS values found')
 
-print('Execution time (BENCH_EXEC_SECS) across nodes:')
+print('Execution time (EXEC_SECS) across nodes:')
 if exec_values:
     print(f'  min: {min(exec_values):.3f}s  max: {max(exec_values):.3f}s  avg: {sum(exec_values) / len(exec_values):.3f}s  (n={len(exec_values)})')
 else:
-    print('  no BENCH_EXEC_SECS values found')
+    print('  no EXEC_SECS values found')
+
+print('Round durations (coordinator BENCH_ROUND timestamps):')
+if round_durations:
+    for name in ROUND_NAMES[:-1]:
+        if name in round_durations:
+            print(f'  {name}: {round_durations[name]:.3f}s')
+else:
+    print('  no BENCH_ROUND timestamps found')
 " "$OUT_CSV" "$RAW" "$REGIONS"
+
+PROFILE_COUNT=$(find "profiles/$RUN_TS" \( -name '*.bpftrace.txt' -o -name '*-input-path.txt' \) 2>/dev/null | wc -l | tr -d ' ')
+if [ "$PROFILE_COUNT" -gt 0 ]; then
+    echo ""
+    echo "Fetched $PROFILE_COUNT bpftrace profile(s) into profiles/$RUN_TS/"
+else
+    echo ""
+    echo "WARNING: no bpftrace profiles fetched (bpftrace missing from the image, or profiling didn't attach)" >&2
+fi

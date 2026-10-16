@@ -9,15 +9,31 @@ set -e
 # coordinator/nodes can run a session with.
 THRESHOLD=1
 
+# Every run is a fresh one-off execution: the coordinator is started with
+# --one-off <hash>,<execution-id> (registering exactly this execution and
+# exiting once party0 confirms ProgramFinished and calls request_shutdown),
+# and party0 is started with STOFFEL_ONE_OFF set so entrypoint.sh adds
+# stoffel-run's --one-off flag. This execution ID is fixed since each run
+# gets a fresh coordinator/party set of containers (see RUN_ID) rather than
+# a standing coordinator serving multiple executions.
+EXECUTION_ID=0000000000000000000000000000000000000000000000000000000000000001
+
 . "$(dirname "$0")/regions"
 
 # Unique per-run docker container/log-stream name suffix.
 RUN_ID="$(date +%s)-$$"
 CONTAINER_NAME="stoffel-run"
 
+# RUN_TS identifies this invocation and is shared with client-logs/<RUN_TS>/
+# (run-with-clients reads it back out of run-env.sh once this script
+# returns) and profiles/<RUN_TS>/ (get-results reads it back the same way
+# when pulling bpftrace profiles down), so a given run's logs/client-logs/
+# profiles can all be found by the same timestamp.
+RUN_TS="$(date -u +%Y-%m-%dT%H-%M-%SZ)"
+
 usage() {
-    echo "Usage: $0 <program-filename> [--input-total <n>] [--backend avss|honeybadger] [--curve <curve>] [--num-parties <n>] [--threshold <t>]" >&2
-    echo "  e.g.: $0 client_mul.stflb --input-total 4 --backend avss --curve bls12-381 --num-parties 4 --threshold 1" >&2
+    echo "Usage: $0 <program-filename> [--n-input-clients <n>] [--client-input-count <n>] [--backend avss|honeybadger] [--curve <curve>] [--num-parties <n>] [--threshold <t>] [--input-path-profile] [--coord-only | --parties-only]" >&2
+    echo "  e.g.: $0 client_mul.stflb --n-input-clients 4 --client-input-count 3 --backend avss --curve bls12-381 --num-parties 4 --threshold 1" >&2
     echo "" >&2
     echo "Parties are deployed one per region (see regions.conf); --num-parties selects" >&2
     echo "how many of them (party0..party<n-1>) are actually started (default: 4), and is" >&2
@@ -29,21 +45,49 @@ usage() {
     echo "" >&2
     echo "Set STOFFEL_AUTH_TOKEN in the environment to pass an auth token to every node" >&2
     echo "(default: 1)." >&2
+    echo "" >&2
+    echo "Pass --input-path-profile to additionally attach" >&2
+    echo "scripts/stoffel-input-path.bt to each party, breaking the client-input path" >&2
+    echo "down into named phases (reservation, mask distribution, input-collection" >&2
+    echo "wait, reconstruct wait, ...) with wall-clock and on-CPU time per phase," >&2
+    echo "fetched by get-results into profiles/<RUN_TS>/node<N>-input-path.txt and" >&2
+    echo "summarized with StoffelVM/scripts/summarize-stoffel-input-path.awk. Off by" >&2
+    echo "default — unlike profile.bt this needs the party's PID up front, so passing" >&2
+    echo "it changes each party container's startup sequence (entrypoint.sh is" >&2
+    echo "backgrounded instead of run in the foreground) to capture it." >&2
+    echo "" >&2
+    echo "--coord-only starts only the coordinator (and writes client-env.sh/log-env.sh" >&2
+    echo "for the run, including every active party's public IP, resolved from" >&2
+    echo "CloudFormation up front regardless of whether the parties are actually" >&2
+    echo "running yet) without starting any party; --parties-only starts the parties" >&2
+    echo "for a run whose coordinator was already started with --coord-only, reusing" >&2
+    echo "that run's client-env.sh/log-env.sh/run-env.sh instead of resetting them." >&2
+    echo "See run-with-clients-first, which drives both phases with clients started" >&2
+    echo "in between so they're already connected and waiting on the coordinator" >&2
+    echo "before InputMaskReservation opens, instead of racing party preprocessing." >&2
     exit 1
 }
 
 PROGRAM="${1:?$(usage)}"; shift
 
-N_INPUTS=""
+N_INPUT_CLIENTS=""
+CLIENT_INPUT_COUNT="1"
 STOFFEL_MPC_BACKEND="honeybadger"
 STOFFEL_MPC_CURVE="bls12-381"
 NUM_PARTIES="4"
+INPUT_PATH_PROFILE=""
+COORD_ONLY=""
+PARTIES_ONLY=""
 while [ $# -gt 0 ]; do
     case "$1" in
-        --input-total) N_INPUTS="$2"; shift 2 ;;
+        --n-input-clients) N_INPUT_CLIENTS="$2"; shift 2 ;;
+        --client-input-count) CLIENT_INPUT_COUNT="$2"; shift 2 ;;
         --curve)       STOFFEL_MPC_CURVE="$2"; shift 2 ;;
         --num-parties) NUM_PARTIES="$2"; shift 2 ;;
         --threshold)   THRESHOLD="$2"; shift 2 ;;
+        --input-path-profile) INPUT_PATH_PROFILE="1"; shift ;;
+        --coord-only) COORD_ONLY="1"; shift ;;
+        --parties-only) PARTIES_ONLY="1"; shift ;;
         --backend)
             case "$2" in
                 avss|honeybadger) STOFFEL_MPC_BACKEND="$2" ;;
@@ -54,6 +98,20 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+if [ -n "$COORD_ONLY" ] && [ -n "$PARTIES_ONLY" ]; then
+    echo "--coord-only and --parties-only are mutually exclusive" >&2
+    usage
+fi
+
+if [ -n "$PARTIES_ONLY" ]; then
+    for f in client-env.sh log-env.sh run-env.sh; do
+        if [ ! -f "$(dirname "$0")/$f" ]; then
+            echo "ERROR: $f not found — run '$0 ... --coord-only' first" >&2
+            exit 1
+        fi
+    done
+fi
+
 case "$THRESHOLD" in
     ''|*[!0-9]*) echo "Invalid --threshold: $THRESHOLD (expected an integer)" >&2; usage ;;
 esac
@@ -62,6 +120,16 @@ MIN_PARTIES=$((2 * THRESHOLD + 1))
 case "$NUM_PARTIES" in
     ''|*[!0-9]*) echo "Invalid --num-parties: $NUM_PARTIES (expected an integer)" >&2; usage ;;
 esac
+
+case "$CLIENT_INPUT_COUNT" in
+    ''|*[!0-9]*) echo "Invalid --client-input-count: $CLIENT_INPUT_COUNT (expected an integer)" >&2; usage ;;
+esac
+
+if [ -n "$N_INPUT_CLIENTS" ]; then
+    case "$N_INPUT_CLIENTS" in
+        *[!0-9]*) echo "Invalid --n-input-clients: $N_INPUT_CLIENTS (expected an integer)" >&2; usage ;;
+    esac
+fi
 
 # --- Determine how many party stacks are actually deployed. Stacks are
 # deployed as a contiguous prefix of PARTY_REGIONS (see app.py), so probe
@@ -100,6 +168,31 @@ while [ "$IDX" -le "$LAST_PARTY" ]; do
     NODE_CERTS="${NODE_CERTS:+$NODE_CERTS,}/app/ids/pub/nodes/node${IDX}.crt"
     IDX=$((IDX + 1))
 done
+
+# Build the expected-clients cert list from whatever client certs actually
+# exist in ../ids right now, capped to --n-input-clients if given. This is
+# never baked into anything persistent — it's only ever passed to the
+# coordinator/party containers at run time.
+CLIENTS_DIR="$(dirname "$0")/../ids/pub/clients"
+STOFFEL_EXPECTED_CLIENTS=""
+if [ -d "$CLIENTS_DIR" ]; then
+    CERT_LIST=$(ls "$CLIENTS_DIR" | grep -E '^client[0-9]+\.crt$' | sort -V)
+    if [ -n "$N_INPUT_CLIENTS" ]; then
+        if [ "$N_INPUT_CLIENTS" -eq 0 ]; then
+            CERT_LIST=""
+        else
+            CERT_LIST=$(echo "$CERT_LIST" | head -n "$N_INPUT_CLIENTS")
+        fi
+    fi
+    for f in $CERT_LIST; do
+        STOFFEL_EXPECTED_CLIENTS="${STOFFEL_EXPECTED_CLIENTS:+$STOFFEL_EXPECTED_CLIENTS,}/app/ids/pub/clients/$f"
+    done
+fi
+N_INPUT_CLIENTS_RESOLVED=0
+if [ -n "$STOFFEL_EXPECTED_CLIENTS" ]; then
+    N_INPUT_CLIENTS_RESOLVED=$(echo "$STOFFEL_EXPECTED_CLIENTS" | tr ',' '\n' | wc -l | tr -d ' ')
+fi
+N_INPUTS=$((N_INPUT_CLIENTS_RESOLVED * CLIENT_INPUT_COUNT))
 
 get_output() {
     # get_output <stack> <region> <output-key>
@@ -159,6 +252,37 @@ wait_ssm() {
     done
 }
 
+# wait_port <host> <port> <label> [<max-wait-seconds>] — polls (via a plain
+# python3 socket connect, since this needs no extra dependency) until a TCP
+# connection to <host>:<port> succeeds. Used to confirm the coordinator's RPC
+# listener is actually up before returning from --coord-only / full mode, see
+# the comment at its call site.
+wait_port() {
+    HOST="$1"; PORT="$2"; LABEL="$3"; MAX_WAIT="${4:-60}"
+    ELAPSED=0
+    while :; do
+        if python3 -c "
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(2)
+try:
+    s.connect((sys.argv[1], int(sys.argv[2])))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+" "$HOST" "$PORT" >/dev/null 2>&1; then
+            return 0
+        fi
+        if [ "$ELAPSED" -ge "$MAX_WAIT" ]; then
+            echo "ERROR: $LABEL ($HOST:$PORT) not accepting connections after ${MAX_WAIT}s" >&2
+            exit 1
+        fi
+        sleep 1
+        ELAPSED=$((ELAPSED + 1))
+    done
+}
+
 # ping_snippet <self-name> <addr-book> — shell snippet (single line, safe to
 # embed inside a single-quoted `docker run ... -c '...'` argument) that pings
 # every entity in <addr-book> except <self-name>. Every address in the book
@@ -177,6 +301,29 @@ for pair in addr_book.split():
         continue
     parts.append(f'echo \"Pinging {name}...\"; ping -c 4 {ip} || true;')
 print(' '.join(parts))
+" "$1" "$2"
+}
+
+# bpftrace_snippet <comm> <label> — shell snippet (single line, safe to
+# embed inside a single-quoted `docker run ... -c '...'` argument) that
+# launches /app/profile.bt in the background against processes named
+# <comm>, before the main command starts. Output goes to
+# /app/profiles/<label>.bpftrace.txt, which is bind-mounted from
+# /home/ec2-user/profiles on the instance (see the docker run flags below)
+# so it survives even the abrupt `docker rm -f` the coordinator's container
+# gets on every subsequent run-nodes invocation — profile.bt flushes
+# periodically for exactly that reason, see its header comment. Best-effort:
+# a missing bpftrace binary (e.g. an older cached image) just skips
+# profiling silently rather than failing the run.
+bpftrace_snippet() {
+    python3 -c "
+import sys
+comm, label = sys.argv[1], sys.argv[2]
+print(
+    'if command -v bpftrace >/dev/null 2>&1; then '
+    f'bpftrace /app/profile.bt {comm} >\"/app/profiles/{label}.bpftrace.txt\" 2>&1 & '
+    'fi;'
+)
 " "$1" "$2"
 }
 
@@ -228,54 +375,142 @@ COORD_ADDR="${COORD_PUBLIC_IP}:31415"
 PARTY0_PUBLIC_IP="$PUBLIC_IP_0"
 BOOTSTRAP_ADDR="${PARTY0_PUBLIC_IP}:9000"
 
-# Reset client/log env files
-printf '#!/bin/sh\n' > client-env.sh
-printf '#!/bin/sh\n' > log-env.sh
-echo "ACTIVE_PARTIES=\"$(seq 0 "$LAST_PARTY" | tr '\n' ' ')\"" >> log-env.sh
+# Snapshot the outgoing run's CloudWatch logs (via ./tail-logs, coordinator +
+# every active party from the previous run's log-env.sh) before it's
+# overwritten below — same idea as the docker-compose deployments' local
+# `docker compose logs` snapshot in run-nodes/deploy. Named after that
+# *outgoing* run's own RUN_TS (read back from the last invocation's
+# run-env.sh) rather than "now", so logs/<ts>.txt lines up with the
+# client-logs/<ts>/ and profiles/<ts>/ that same run produced. Falls back to
+# "now" if run-env.sh doesn't exist yet (e.g. the very first invocation).
+# All of the following (previous-run log snapshot, and resetting
+# client-env.sh/log-env.sh/run-env.sh for this run) only applies when this
+# invocation is starting a fresh run -- i.e. full mode or --coord-only.
+# --parties-only continues a run whose coordinator was already started with
+# --coord-only, so it must leave those files (and their RUN_TS) alone and
+# just append its own party entries to log-env.sh below.
+if [ -z "$PARTIES_ONLY" ]; then
+    if [ -f "$(dirname "$0")/log-env.sh" ]; then
+        (
+            . "$(dirname "$0")/log-env.sh"
+            [ -f "$(dirname "$0")/run-env.sh" ] && . "$(dirname "$0")/run-env.sh"
+            PREV_RUN_TS="${RUN_TS:-$(date -u +%Y-%m-%dT%H-%M-%SZ)}"
+            LOGS_DIR="$(dirname "$0")/logs"
+            mkdir -p "$LOGS_DIR"
+            TARGETS="coord"
+            for IDX in $ACTIVE_PARTIES; do
+                TARGETS="$TARGETS node$IDX"
+            done
+            # shellcheck disable=SC2086
+            "$(dirname "$0")/tail-logs" $TARGETS > "$LOGS_DIR/$PREV_RUN_TS.txt" 2>&1
+            echo "Saved previous run's logs to logs/$PREV_RUN_TS.txt"
+        ) || true
+    fi
+
+    # Reset client/log env files
+    printf '#!/bin/sh\n' > client-env.sh
+    printf '#!/bin/sh\n' > log-env.sh
+    echo "ACTIVE_PARTIES=\"$(seq 0 "$LAST_PARTY" | tr '\n' ' ')\"" >> log-env.sh
+
+    # Persist this run's own RUN_TS (see the note above its assignment) for
+    # run-with-clients and get-results to read back after this script returns.
+    printf '#!/bin/sh\n' > run-env.sh
+    echo "RUN_TS=\"$RUN_TS\"" >> run-env.sh
+fi
 
 echo "Starting Stoffel EC2 cross-region cluster..."
-[ -n "$N_INPUTS" ] && echo "  input total:   ${N_INPUTS}"
+echo "  execution id:  ${EXECUTION_ID}"
+echo "  input clients: ${N_INPUT_CLIENTS_RESOLVED}"
+echo "  inputs/client: ${CLIENT_INPUT_COUNT}"
+echo "  input total:   ${N_INPUTS}"
 echo "  backend:       ${STOFFEL_MPC_BACKEND}"
 echo "  curve:         ${STOFFEL_MPC_CURVE}"
 echo "  parties:       ${NUM_PARTIES} of ${DEPLOYED_PARTIES}"
 echo "  threshold:     ${THRESHOLD}"
 
-{
-    echo "COORD_PUBLIC_IP=$COORD_PUBLIC_IP"
-    echo "PARTY0_PUBLIC_IP=$PARTY0_PUBLIC_IP"
-} >> client-env.sh
-{
-    echo "COORD_REGION=$COORD_REGION"
-    echo "COORD_LOG_GROUP=$COORD_LOG_GROUP"
-    echo "COORD_LOG_STREAM=coordinator/$RUN_ID"
-    echo "COORD_INSTANCE=$COORD_INSTANCE"
-} >> log-env.sh
+if [ -z "$PARTIES_ONLY" ]; then
+    {
+        echo "COORD_PUBLIC_IP=$COORD_PUBLIC_IP"
+        echo "PARTY0_PUBLIC_IP=$PARTY0_PUBLIC_IP"
+        echo "EXECUTION_ID=$EXECUTION_ID"
+        echo "PROGRAM=$PROGRAM_BASENAME"
+        echo "PROGRAMS_BUCKET=$BUCKET"
+    } >> client-env.sh
+    {
+        echo "COORD_REGION=$COORD_REGION"
+        echo "COORD_LOG_GROUP=$COORD_LOG_GROUP"
+        echo "COORD_LOG_STREAM=coordinator/$RUN_ID"
+        echo "COORD_INSTANCE=$COORD_INSTANCE"
+    } >> log-env.sh
 
-# build_coord_script <n-inputs> <backend> <num-parties> <threshold> \
+    # Every active party's public IP (an Elastic IP allocated at `cdk deploy`
+    # time, already resolved above regardless of whether the party is
+    # actually running) so run-client can build --servers as soon as
+    # client-env.sh exists -- in particular, before --parties-only has
+    # started anything, when this is a --coord-only run.
+    IDX=1
+    while [ "$IDX" -le "$LAST_PARTY" ]; do
+        eval "IP=\$PUBLIC_IP_$IDX"
+        echo "PARTY${IDX}_PUBLIC_IP=$IP" >> client-env.sh
+        IDX=$((IDX + 1))
+    done
+fi
+
+# build_coord_script <n-inputs> <expected-clients> <backend> <num-parties> <threshold> \
 #   <node-certs> <log-group> <region> <stream> <image> <auth-token> \
-#   <container-name> <pings>
+#   <container-name> <pings> <bucket> <execution-id> <bpf-snippet>
 build_coord_script() {
     python3 -c "
 import sys
-(n_inputs, backend, num_parties, threshold, node_certs, log_group, region, stream, image,
- auth_token, container, pings) = sys.argv[1:13]
+(n_inputs, expected_clients, backend, num_parties, threshold, node_certs, log_group, region, stream,
+ image, auth_token, container, pings, bucket, execution_id, bpf_snippet) = sys.argv[1:17]
 run_coord_args = (
     '--addr 0.0.0.0 '
-    '--hash 0000000000000000000000000000000000000000000000000000000000000000 '
+#   '--hash 0000000000000000000000000000000000000000000000000000000000000000 '
+    f'--one-off 0000000000000000000000000000000000000000000000000000000000000002,{execution_id} '
     '--server-cert /app/ids/pub/coord.crt --server-key /app/ids/priv/coord.der '
     f'--n {num_parties} --t {threshold} --n-inputs {n_inputs or 0} --backend {backend} '
-    '--output-clients /app/ids/pub/clients/client0.crt,/app/ids/pub/clients/client1.crt '
     f'--initial-mpc-nodes {node_certs}'
 )
-entry = f'/app/run-coord {run_coord_args}; EXIT=\$?; {pings} exit \$EXIT'
+if expected_clients:
+    run_coord_args += f' --output-clients {expected_clients}'
+entry = f'{bpf_snippet} /app/run-coord {run_coord_args}; EXIT=\$?; {pings} exit \$EXIT'
 registry = image.split('/')[0]
 lines = [
     'set -e',
     f'aws ecr get-login-password --region {region} | docker login --username AWS --password-stdin {registry}',
+    # Identity certs/keys are not baked into the coordinator image (see
+    # StoffelCoordinatorStack's docstring in app.py) — user_data already
+    # seeded /home/ec2-user/ids at instance boot, but re-sync here too so a
+    # rotated cert takes effect on the next run without replacing the
+    # instance.
+    f'mkdir -p /home/ec2-user/ids',
+    f'aws s3 cp --recursive s3://{bucket}/ids/ /home/ec2-user/ids/',
+    # bpftrace output goes here (see bpftrace_snippet) — a host path, not a
+    # container path, so it survives the 'docker rm -f' below on every
+    # subsequent run.
+    f'mkdir -p /home/ec2-user/profiles',
     f'docker pull {image}',
     f'docker rm -f {container} >/dev/null 2>&1 || true',
     f'docker run -d --name {container} --network host --log-driver awslogs '
     f'--log-opt awslogs-region={region} --log-opt awslogs-group={log_group} --log-opt awslogs-stream={stream} '
+    # --privileged + the debugfs mount are what let bpftrace inside the
+    # container attach kprobes/tracepoints — Docker's default seccomp
+    # profile blocks the bpf() syscall otherwise, and /sys/kernel/debug
+    # isn't part of a container's own sysfs mount by default. Acceptable
+    # here since this is a single-tenant, operator-owned instance.
+    #
+    # --pid=host is what makes ustack symbol resolution actually work:
+    # profile:hz samples record the PID as seen from the kernel's root PID
+    # namespace, but bpftrace resolves each frame by opening
+    # /proc/<pid>/exe — and without --pid=host, that lookup runs against
+    # the container's OWN (remapped) /proc, where the root-namespace PID
+    # doesn't exist, even though bpftrace and the traced binary are in the
+    # same container. With --pid=host the container's /proc IS the host's,
+    # so the lookup resolves and symbols print instead of raw addresses.
+    f'--privileged --pid=host -v /sys/kernel/debug:/sys/kernel/debug:rw '
+    f'-v /home/ec2-user/ids:/app/ids:ro '
+    f'-v /home/ec2-user/profiles:/app/profiles:rw '
     f'-e STOFFEL_AUTH_TOKEN=\"{auth_token}\" '
     f'--entrypoint /bin/bash {image} -c \'{entry}\'',
 ]
@@ -283,26 +518,51 @@ print('\n'.join(lines))
 " "$@"
 }
 
-echo "Starting coordinator in $COORD_REGION..."
-COORD_SCRIPT=$(mktemp)
-build_coord_script "$N_INPUTS" "$STOFFEL_MPC_BACKEND" "$NUM_PARTIES" "$THRESHOLD" "$NODE_CERTS" \
-    "$COORD_LOG_GROUP" "$COORD_REGION" "coordinator/$RUN_ID" "$COORD_IMAGE" "$AUTH_TOKEN" \
-    "$CONTAINER_NAME" "$(ping_snippet coord "$ADDR_BOOK")" > "$COORD_SCRIPT"
-COORD_CMD_ID=$(send_ssm "$COORD_REGION" "$COORD_INSTANCE" "$COORD_SCRIPT")
-rm -f "$COORD_SCRIPT"
-wait_ssm "$COORD_REGION" "$COORD_INSTANCE" "$COORD_CMD_ID" "coordinator"
-echo "  started (command $COORD_CMD_ID)"
+if [ -z "$PARTIES_ONLY" ]; then
+    echo "Starting coordinator in $COORD_REGION..."
+    COORD_SCRIPT=$(mktemp)
+    build_coord_script "$N_INPUTS" "$STOFFEL_EXPECTED_CLIENTS" "$STOFFEL_MPC_BACKEND" "$NUM_PARTIES" "$THRESHOLD" "$NODE_CERTS" \
+        "$COORD_LOG_GROUP" "$COORD_REGION" "coordinator/$RUN_ID" "$COORD_IMAGE" "$AUTH_TOKEN" \
+        "$CONTAINER_NAME" "$(ping_snippet coord "$ADDR_BOOK")" "$BUCKET" "$EXECUTION_ID" \
+        "$(bpftrace_snippet run-coord coord)" > "$COORD_SCRIPT"
+    COORD_CMD_ID=$(send_ssm "$COORD_REGION" "$COORD_INSTANCE" "$COORD_SCRIPT")
+    rm -f "$COORD_SCRIPT"
+    wait_ssm "$COORD_REGION" "$COORD_INSTANCE" "$COORD_CMD_ID" "coordinator"
+    echo "  started (command $COORD_CMD_ID)"
+
+    # `docker run -d` above only confirms the container was launched, not that
+    # the coordinator's RPC listener is actually bound yet -- and unlike
+    # connect_to_all_servers on the party-RPC path, stoffel-run's off-chain
+    # coordinator client makes a single connection attempt with no retry (see
+    # OffChainCoordinatorClient::start_rpc_client_for_execution /
+    # self_signed_certs::setup_client in crates/off-chain), so a client started
+    # right after this call returns could otherwise race the coordinator's own
+    # startup and fail outright instead of just waiting.
+    echo "Waiting for coordinator RPC to accept connections..."
+    wait_port "$COORD_PUBLIC_IP" 31415 "coordinator"
+    echo "  ready"
+fi
+
+if [ -n "$COORD_ONLY" ]; then
+    echo "Coordinator started; skipping parties (--coord-only)."
+    echo ""
+    echo "Client environment written to client-env.sh — clients can be started now;"
+    echo "they will connect and wait on the coordinator until parties are started."
+    echo "Run '$0 $PROGRAM_BASENAME ... --parties-only' to start the parties."
+    exit 0
+fi
 
 # build_party_script <party-id> <bind-port> <rpc-port> <bucket> <program-basename> \
-#   <program-path> <n-inputs> <backend> <curve> <num-parties> <threshold> \
+#   <program-path> <expected-clients> <client-input-count> <backend> <curve> <num-parties> <threshold> \
 #   <coord-addr> <bootstrap-addr-or-empty> <advertise-ip> <log-group> <region> <stream> \
-#   <image> <auth-token> <container-name> <pings>
+#   <image> <auth-token> <container-name> <pings> <execution-id> <bpf-snippet> <label> \
+#   <input-path-profile>
 build_party_script() {
     python3 -c "
 import sys
-(party_id, bind_port, rpc_port, bucket, base, path, n_inputs, backend, curve, num_parties,
- threshold, coord_addr, bootstrap_addr, advertise_ip, log_group, region, stream, image, auth_token,
- container, pings) = sys.argv[1:22]
+(party_id, bind_port, rpc_port, bucket, base, path, expected_clients, client_input_count, backend,
+ curve, num_parties, threshold, coord_addr, bootstrap_addr, advertise_ip, log_group, region, stream,
+ image, auth_token, container, pings, execution_id, bpf_snippet, label, input_path_profile) = sys.argv[1:27]
 
 env = {
     'STOFFEL_AUTH_TOKEN': auth_token,
@@ -322,32 +582,56 @@ env = {
     'STOFFEL_MPC_BACKEND': backend,
     'STOFFEL_MPC_CURVE': curve,
     'STOFFEL_COORD_ADDR': coord_addr,
+    # Must match the execution ID the coordinator was one-off-registered
+    # for (see build_coord_script) — entrypoint.sh requires this for
+    # leader/party roles and passes it through as stoffel-run's
+    # --execution-id.
+    'STOFFEL_EXECUTION_ID': execution_id,
     # Each party is in its own region/VPC, reachable from the others only via
     # its public Elastic IP (already resolved from CFN outputs) — without
     # this, entrypoint.sh falls back to 'hostname -i' (the private VPC IP)
     # for --advertise, which peers in other regions/VPCs can't route to.
     'STOFFEL_ADVERTISE_IP': advertise_ip,
-    # Identity allowed to call `reset` on this node's RPC server, needed for
-    # --persistent-runs (not yet exposed by this script, but already
-    # supported by the StoffelVM image this deployment builds from). Without
-    # this, a node's RPC server defaults its designated party to its own
-    # cert, so party0 (which drives resets between persistent runs) can only
-    # reset itself and every other party rejects its reset calls.
-    'STOFFEL_NODE_RPC_DESIGNATED_PARTY_CERT': '/app/ids/pub/nodes/node0.crt',
+    # Only read by entrypoint.sh for the leader role, but harmless to set
+    # for every party — tells the leader to call the off-chain
+    # coordinator's request_shutdown RPC once it has confirmed the
+    # execution reached ProgramFinished, matching the coordinator's
+    # --one-off flag above.
+    'STOFFEL_ONE_OFF': 'true',
 }
-if n_inputs:
-    env['STOFFEL_CLIENT_INPUT_TOTAL'] = n_inputs
+if expected_clients:
+    env['STOFFEL_EXPECTED_CLIENTS'] = expected_clients
+if client_input_count:
+    env['STOFFEL_CLIENT_INPUT_COUNT'] = client_input_count
 if bootstrap_addr:
     env['STOFFEL_BOOTSTRAP_ADDR'] = bootstrap_addr
 
 env_flags = ' '.join(f'-e {k}=\"{v}\"' for k, v in env.items())
 
-entry = f'/app/entrypoint.sh; EXIT=\$?; {pings} ' \
+tail = f'{pings} ' \
     'MEM=\$(cat /sys/fs/cgroup/memory.peak 2>/dev/null' \
     ' || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null' \
     ' || cat /sys/fs/cgroup/memory.current 2>/dev/null);' \
     ' [ -n \"\$MEM\" ] && echo \"PEAK_MEM_BYTES: \$MEM\";' \
     ' exit \$EXIT'
+
+if input_path_profile:
+    # Unlike bpf_snippet (profile.bt, matched by comm — it can start before
+    # stoffel-run exists), stoffel-input-path.bt uprobes a specific PID, and
+    # the first phase boundary fires within ~1-2s of the binary starting.
+    # So entrypoint.sh has to be backgrounded to grab its PID (stable across
+    # entrypoint.sh's final 'exec' into stoffel-run, same reasoning as
+    # profile-pid.bt's header comment) *before* stoffel-run itself starts,
+    # rather than run in the foreground like the default entry below.
+    entry = (
+        f'{bpf_snippet} /app/entrypoint.sh & APP_PID=\$!; '
+        'if command -v bpftrace >/dev/null 2>&1; then '
+        f'bpftrace /app/stoffel-input-path.bt \$APP_PID >\"/app/profiles/{label}-input-path.txt\" 2>&1 & '
+        'fi; '
+        'wait \$APP_PID; EXIT=\$?; ' + tail
+    )
+else:
+    entry = f'{bpf_snippet} /app/entrypoint.sh; EXIT=\$?; ' + tail
 
 registry = image.split('/')[0]
 lines = [
@@ -362,12 +646,21 @@ lines = [
     # instance.
     f'mkdir -p /home/ec2-user/ids',
     f'aws s3 cp --recursive s3://{bucket}/ids/ /home/ec2-user/ids/',
+    # bpftrace output goes here (see bpftrace_snippet) — a host path, so it
+    # survives the container being torn down between runs.
+    f'mkdir -p /home/ec2-user/profiles',
     f'docker pull {image}',
     f'docker rm -f {container} >/dev/null 2>&1 || true',
     f'docker run -d --name {container} --network host --log-driver awslogs '
     f'--log-opt awslogs-region={region} --log-opt awslogs-group={log_group} --log-opt awslogs-stream={stream} '
+    # --privileged + the debugfs mount are what let bpftrace inside the
+    # container attach kprobes/tracepoints, and --pid=host is what makes
+    # ustack symbol resolution actually work — see build_coord_script's
+    # copy of this comment for why.
+    f'--privileged --pid=host -v /sys/kernel/debug:/sys/kernel/debug:rw '
     f'-v /home/ec2-user/programs:/app/programs:ro '
     f'-v /home/ec2-user/ids:/app/ids:ro '
+    f'-v /home/ec2-user/profiles:/app/profiles:rw '
     f'{env_flags} '
     f'--entrypoint /bin/bash {image} -c \'{entry}\'',
 ]
@@ -377,11 +670,13 @@ print('\n'.join(lines))
 
 echo "Starting party0 in $(party_region 0)..."
 PARTY0_SCRIPT=$(mktemp)
-build_party_script "0" "9000" "16180" "$BUCKET" "$PROGRAM_BASENAME" "$PROGRAM_PATH" "$N_INPUTS" \
+build_party_script "0" "9000" "16180" "$BUCKET" "$PROGRAM_BASENAME" "$PROGRAM_PATH" "$STOFFEL_EXPECTED_CLIENTS" \
+    "$CLIENT_INPUT_COUNT" \
     "$STOFFEL_MPC_BACKEND" "$STOFFEL_MPC_CURVE" "$NUM_PARTIES" "$THRESHOLD" "$COORD_ADDR" "" \
     "$PARTY0_PUBLIC_IP" \
     "$LOG_GROUP_0" "$REGION_0" "party0/$RUN_ID" "$IMAGE_0" "$AUTH_TOKEN" "$CONTAINER_NAME" \
-    "$(ping_snippet node0 "$ADDR_BOOK")" > "$PARTY0_SCRIPT"
+    "$(ping_snippet node0 "$ADDR_BOOK")" "$EXECUTION_ID" \
+    "$(bpftrace_snippet stoffel-run node0)" "node0" "$INPUT_PATH_PROFILE" > "$PARTY0_SCRIPT"
 PARTY0_CMD_ID=$(send_ssm "$REGION_0" "$INSTANCE_0" "$PARTY0_SCRIPT")
 rm -f "$PARTY0_SCRIPT"
 wait_ssm "$REGION_0" "$INSTANCE_0" "$PARTY0_CMD_ID" "party0"
@@ -413,9 +708,10 @@ if [ "$LAST_PARTY" -ge 1 ]; then
         eval "PARTY_PUBLIC_IP=\$PUBLIC_IP_$IDX"
         SCRIPT=$(mktemp)
         build_party_script "$IDX" "$BIND_PORT" "$RPC_PORT" "$BUCKET" "$PROGRAM_BASENAME" "$PROGRAM_PATH" \
-            "$N_INPUTS" "$STOFFEL_MPC_BACKEND" "$STOFFEL_MPC_CURVE" "$NUM_PARTIES" "$THRESHOLD" "$COORD_ADDR" \
+            "$STOFFEL_EXPECTED_CLIENTS" "$CLIENT_INPUT_COUNT" "$STOFFEL_MPC_BACKEND" "$STOFFEL_MPC_CURVE" "$NUM_PARTIES" "$THRESHOLD" "$COORD_ADDR" \
             "$BOOTSTRAP_ADDR" "$PARTY_PUBLIC_IP" "$LOG_GROUP" "$REGION" "party${IDX}/$RUN_ID" "$IMAGE" "$AUTH_TOKEN" \
-            "$CONTAINER_NAME" "$(ping_snippet "node${IDX}" "$ADDR_BOOK")" > "$SCRIPT"
+            "$CONTAINER_NAME" "$(ping_snippet "node${IDX}" "$ADDR_BOOK")" "$EXECUTION_ID" \
+            "$(bpftrace_snippet stoffel-run "node${IDX}")" "node${IDX}" "$INPUT_PATH_PROFILE" > "$SCRIPT"
         CMD_ID=$(send_ssm "$REGION" "$INSTANCE" "$SCRIPT")
         rm -f "$SCRIPT"
         eval "CMD_ID_$IDX=\$CMD_ID"
@@ -443,17 +739,11 @@ if [ "$LAST_PARTY" -ge 1 ]; then
     done
 fi
 
-# client-env.sh needs every active party's public IP, not just party0's.
-IDX=1
-while [ "$IDX" -le "$LAST_PARTY" ]; do
-    eval "IP=\$PUBLIC_IP_$IDX"
-    echo "PARTY${IDX}_PUBLIC_IP=$IP" >> client-env.sh
-    IDX=$((IDX + 1))
-done
-
 echo "All nodes started."
 echo ""
-echo "Client environment written to client-env.sh — run './run-client <client_id> <inputs>' to start a client."
+if [ -z "$PARTIES_ONLY" ]; then
+    echo "Client environment written to client-env.sh — run './run-client <client_id> <inputs>' to start a client."
+fi
 echo "Log streams written to log-env.sh."
 echo "Every node pings its peers immediately after finishing its work (addresses were known up front) —"
 echo "run './ping-matrix' once the run has finished to build the RTT matrix."

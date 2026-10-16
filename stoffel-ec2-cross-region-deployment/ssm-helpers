@@ -1,0 +1,89 @@
+#!/bin/sh
+# Shared AWS/SSM helpers used by the standing-* scripts (standing-deploy,
+# standing-upload-program, standing-run, standing-cancel). Factored out here
+# rather than added to run-nodes so the one-off workflow's script stays
+# untouched.
+#
+# Source this after `. ./regions`.
+
+# get_output <stack> <region> <output-key>
+get_output() {
+    aws cloudformation describe-stacks --stack-name "$1" --region "$2" \
+        --query "Stacks[0].Outputs[?OutputKey=='$3'].OutputValue" \
+        --output text
+}
+
+# send_ssm <region> <instance-id> <script-file> — sends the script as a
+# single AWS-RunShellScript command (via --cli-input-json so multi-line
+# scripts with quotes don't have to survive being embedded in a CLI arg) and
+# prints the command id. Same approach as run-nodes' send_ssm.
+send_ssm() {
+    PARAMS_FILE=$(mktemp)
+    python3 -c "
+import json, sys
+region, instance, script_file = sys.argv[1:4]
+with open(script_file) as f:
+    script = f.read()
+print(json.dumps({
+    'DocumentName': 'AWS-RunShellScript',
+    'InstanceIds': [instance],
+    'Parameters': {'commands': [script]},
+}))
+" "$@" > "$PARAMS_FILE"
+    aws ssm send-command --region "$1" --cli-input-json "file://$PARAMS_FILE" \
+        --query 'Command.CommandId' --output text
+    rm -f "$PARAMS_FILE"
+}
+
+# wait_ssm <region> <instance-id> <command-id> <label> [<max-wait-seconds>] —
+# polls until the command finishes; prints stdout on success (some callers
+# need the script's stdout, e.g. standing-run's prepare/wait round trip).
+# On failure, prints stdout/stderr and exits.
+wait_ssm() {
+    REGION="$1"; INSTANCE="$2"; CMD_ID="$3"; LABEL="$4"; MAX_WAIT="${5:-1800}"
+    ELAPSED=0
+    while :; do
+        STATUS=$(aws ssm get-command-invocation --region "$REGION" --command-id "$CMD_ID" --instance-id "$INSTANCE" \
+            --query 'Status' --output text 2>/dev/null || echo "Pending")
+        case "$STATUS" in
+            Success)
+                aws ssm get-command-invocation --region "$REGION" --command-id "$CMD_ID" --instance-id "$INSTANCE" \
+                    --query 'StandardOutputContent' --output text
+                return 0
+                ;;
+            Cancelled|TimedOut|Failed|Cancelling)
+                echo "ERROR: SSM command failed for $LABEL ($INSTANCE / $REGION): $STATUS" >&2
+                aws ssm get-command-invocation --region "$REGION" --command-id "$CMD_ID" --instance-id "$INSTANCE" \
+                    --query '[StandardOutputContent,StandardErrorContent]' --output text >&2
+                exit 1
+                ;;
+        esac
+        if [ "$ELAPSED" -ge "$MAX_WAIT" ]; then
+            echo "ERROR: SSM command for $LABEL ($INSTANCE / $REGION) still $STATUS after ${MAX_WAIT}s, giving up" >&2
+            exit 1
+        fi
+        sleep 5
+        ELAPSED=$((ELAPSED + 5))
+    done
+}
+
+# standing_pool_id — deterministic nonzero 64-hex pool ID for the process-
+# lifetime physical mesh, derived from the AWS account ID so every operator
+# on the same account computes the same value without sharing a state file.
+# The preprocessing reservoir's identity is derived from this (see
+# standing_preproc_pool_program_id in stoffel-run), so it MUST stay stable
+# across standing-deploy runs or every restart looks like a fresh mesh and
+# rebuilds preprocessing from scratch. Override with STOFFEL_STANDING_POOL_ID
+# for an isolated/test deployment.
+standing_pool_id() {
+    if [ -n "${STOFFEL_STANDING_POOL_ID:-}" ]; then
+        echo "$STOFFEL_STANDING_POOL_ID"
+        return 0
+    fi
+    ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+    python3 -c "
+import hashlib, sys
+account = sys.argv[1]
+print(hashlib.sha256(b'stoffel-ec2-cross-region-standing-pool-v1\x00' + account.encode()).hexdigest())
+" "$ACCOUNT_ID"
+}

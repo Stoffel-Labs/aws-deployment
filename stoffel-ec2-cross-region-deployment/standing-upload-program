@@ -1,0 +1,73 @@
+#!/bin/sh
+# Stage a compiled program for the standing mesh: content-address it locally
+# (the same digest StandingProgramCatalog::load derives from the file's
+# bytes) and upload it to a dedicated S3 prefix that standing-deploy syncs
+# onto every party instance's --program-dir.
+#
+# This never touches the running containers — a standing node's program
+# catalog is loaded once at container startup and never rescanned (see
+# StandingProgramCatalog::load in StoffelVM), so a program uploaded here
+# only becomes runnable after the next ./standing-deploy.
+#
+# Usage: ./standing-upload-program <program-name-or-path>
+#   e.g.: ./standing-upload-program client_mul          (looks for ../programs/client_mul.stflb)
+#         ./standing-upload-program client_mul.stflb
+#         ./standing-upload-program /abs/path/to/client_mul.stflb
+set -e
+
+. "$(dirname "$0")/regions"
+
+usage() {
+    echo "Usage: $0 <program-name-or-path>" >&2
+    echo "  e.g.: $0 client_mul          (looks for ../programs/client_mul.stflb)" >&2
+    echo "        $0 client_mul.stflb" >&2
+    exit 1
+}
+
+ARG="${1:?$(usage)}"
+case "$ARG" in
+    /*|./*|../*)
+        LOCAL_FILE="$ARG" ;;
+    *.stflb)
+        LOCAL_FILE="$(dirname "$0")/../programs/$ARG" ;;
+    *)
+        LOCAL_FILE="$(dirname "$0")/../programs/$ARG.stflb" ;;
+esac
+
+if [ ! -f "$LOCAL_FILE" ]; then
+    echo "ERROR: $LOCAL_FILE not found" >&2
+    echo "  Run: ./build-programs (from the repo root) to build it" >&2
+    exit 1
+fi
+
+BINARY="$(dirname "$0")/../StoffelVM/target/release/stoffel-run"
+if [ ! -f "$BINARY" ]; then
+    echo "ERROR: $BINARY not found — run 'cargo build --release' in ../StoffelVM/" >&2
+    exit 1
+fi
+
+PROGRAM_ID=$("$BINARY" --print-program-id "$LOCAL_FILE" | grep -Eo '[0-9a-f]{64}' | tail -n 1)
+if [ -z "$PROGRAM_ID" ]; then
+    echo "ERROR: could not derive a program ID for $LOCAL_FILE" >&2
+    exit 1
+fi
+
+STACK="StoffelCoordinatorStack"
+BUCKET=$(aws cloudformation describe-stacks --stack-name "$STACK" --region "$COORD_REGION" \
+    --query "Stacks[0].Outputs[?OutputKey=='ProgramsBucketName'].OutputValue" \
+    --output text)
+if [ -z "$BUCKET" ] || [ "$BUCKET" = "None" ]; then
+    echo "ERROR: could not retrieve ProgramsBucketName from stack $STACK in $COORD_REGION" >&2
+    exit 1
+fi
+
+DEST="standing-programs/${PROGRAM_ID}.stflb"
+echo "Uploading $(basename "$LOCAL_FILE") as s3://$BUCKET/$DEST ..."
+aws s3 cp "$LOCAL_FILE" "s3://$BUCKET/$DEST" --region "$COORD_REGION"
+
+echo "Done."
+echo "  program id: $PROGRAM_ID"
+echo ""
+echo "Not runnable yet — each standing node loads its program catalog once at startup."
+echo "Run ./standing-deploy to sync this onto every party instance and make it admissible."
+echo "Then: ./standing-run $(basename "$LOCAL_FILE") [...]"

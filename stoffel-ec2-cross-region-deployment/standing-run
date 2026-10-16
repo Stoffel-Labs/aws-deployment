@@ -1,0 +1,269 @@
+#!/bin/sh
+# Admit and start one execution on the already-running standing mesh (see
+# standing-deploy). This never restarts, replaces, or otherwise touches the
+# party/coordinator containers — it only drops a `prepare` control command
+# into each party's control directory over SSM and waits for the resulting
+# events, the same admission protocol docker/standing-concurrency/acceptance.py
+# uses locally in StoffelVM, adapted to run over SSM since parties here live
+# on separate instances in separate regions with no shared filesystem.
+#
+# On success this writes client-env.sh in the same format run-nodes always
+# has, so ./run-client needs no changes at all.
+#
+# Usage: ./standing-run <program-name-or-.stflb-path-or-program-id> \
+#          [--entry <name>] [--n-clients <n>] [--clients cert0.crt:0,cert1.crt:1,...] \
+#          [--coordination-timeout <seconds>]
+#
+#   --n-clients N        admits client0.crt..client(N-1).crt from ../ids/pub/clients,
+#                         at manifest slots 0..N-1 (default: 0, no clients)
+#   --clients <spec>     explicit certificate:slot pairs, overrides --n-clients
+#                         (needed for split roles, e.g. an output-only client)
+set -e
+
+. "$(dirname "$0")/regions"
+. "$(dirname "$0")/ssm-helpers"
+
+usage() {
+    echo "Usage: $0 <program-name-or-.stflb-path-or-program-id> [--entry <name>] [--n-clients <n>] [--clients cert0.crt:0,...] [--coordination-timeout <seconds>]" >&2
+    exit 1
+}
+
+PROGRAM_ARG="${1:?$(usage)}"; shift
+
+ENTRY="main"
+N_CLIENTS=0
+CLIENTS_OVERRIDE=""
+COORDINATION_TIMEOUT=120
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --entry) ENTRY="$2"; shift 2 ;;
+        --n-clients) N_CLIENTS="$2"; shift 2 ;;
+        --clients) CLIENTS_OVERRIDE="$2"; shift 2 ;;
+        --coordination-timeout) COORDINATION_TIMEOUT="$2"; shift 2 ;;
+        *) echo "Unknown option: $1" >&2; usage ;;
+    esac
+done
+case "$COORDINATION_TIMEOUT" in ''|*[!0-9]*) echo "Invalid --coordination-timeout: $COORDINATION_TIMEOUT" >&2; exit 1 ;; esac
+case "$N_CLIENTS" in ''|*[!0-9]*) echo "Invalid --n-clients: $N_CLIENTS" >&2; exit 1 ;; esac
+
+if [ ! -f "$(dirname "$0")/standing-env.sh" ]; then
+    echo "standing-env.sh not found — run ./standing-deploy first" >&2
+    exit 1
+fi
+. "$(dirname "$0")/standing-env.sh"
+LAST_PARTY=$((NUM_PARTIES - 1))
+
+# --- Resolve program_id: accept a bare 64-hex digest directly, otherwise
+# treat the argument as a local .stflb (name or path) and hash it the same
+# way standing-upload-program and StandingProgramCatalog::load do. ---
+if echo "$PROGRAM_ARG" | grep -qE '^[0-9a-f]{64}$'; then
+    PROGRAM_ID="$PROGRAM_ARG"
+else
+    case "$PROGRAM_ARG" in
+        /*|./*|../*) LOCAL_FILE="$PROGRAM_ARG" ;;
+        *.stflb)     LOCAL_FILE="$(dirname "$0")/../programs/$PROGRAM_ARG" ;;
+        *)           LOCAL_FILE="$(dirname "$0")/../programs/$PROGRAM_ARG.stflb" ;;
+    esac
+    BINARY="$(dirname "$0")/../StoffelVM/target/release/stoffel-run"
+    if [ ! -f "$BINARY" ]; then
+        echo "ERROR: $BINARY not found — run 'cargo build --release' in ../StoffelVM/" >&2
+        exit 1
+    fi
+    if [ ! -f "$LOCAL_FILE" ]; then
+        echo "ERROR: $LOCAL_FILE not found" >&2
+        exit 1
+    fi
+    PROGRAM_ID=$("$BINARY" --print-program-id "$LOCAL_FILE" | grep -Eo '[0-9a-f]{64}' | tail -n 1)
+    if [ -z "$PROGRAM_ID" ]; then
+        echo "ERROR: could not derive a program ID for $LOCAL_FILE" >&2
+        exit 1
+    fi
+fi
+
+# --- Build the client roster (JSON array of {certificate, manifest_slot}). ---
+if [ -n "$CLIENTS_OVERRIDE" ]; then
+    CLIENTS_JSON=$(python3 -c "
+import json, sys
+clients = []
+for item in sys.argv[1].split(','):
+    cert, slot = item.split(':')
+    clients.append({'certificate': cert, 'manifest_slot': int(slot)})
+print(json.dumps(clients))
+" "$CLIENTS_OVERRIDE")
+elif [ "$N_CLIENTS" -gt 0 ]; then
+    CLIENTS_DIR="$(dirname "$0")/../ids/pub/clients"
+    CERT_LIST=$(ls "$CLIENTS_DIR" | grep -E '^client[0-9]+\.crt$' | sort -V | head -n "$N_CLIENTS")
+    CLIENTS_JSON=$(python3 -c "
+import json, sys
+certs = sys.argv[1:]
+print(json.dumps([{'certificate': c, 'manifest_slot': i} for i, c in enumerate(certs)]))
+" $CERT_LIST)
+else
+    CLIENTS_JSON="[]"
+fi
+
+# --- Allocate a fresh nonzero 64-hex execution ID and build the compact
+# prepare admission (the same shape as docker/standing-concurrency/matrix.json). ---
+EXECUTION_ID=$(openssl rand -hex 32)
+while echo "$EXECUTION_ID" | grep -qE '^0+$'; do
+    EXECUTION_ID=$(openssl rand -hex 32)
+done
+
+PAYLOAD=$(python3 -c "
+import json, sys
+execution_id, program_id, entry, clients_json = sys.argv[1:5]
+clients = json.loads(clients_json)
+payload = {
+    'operation': 'prepare',
+    'admission': {
+        'execution_id': execution_id,
+        'program_id': program_id,
+        'entry': entry,
+        'clients': clients,
+    },
+}
+print(json.dumps(payload, separators=(',', ':')))
+" "$EXECUTION_ID" "$PROGRAM_ID" "$ENTRY" "$CLIENTS_JSON")
+
+echo "Admitting execution..."
+echo "  execution id: $EXECUTION_ID"
+echo "  program id:   $PROGRAM_ID"
+echo "  entry:        $ENTRY"
+echo "  clients:      $CLIENTS_JSON"
+
+ACK_TIMEOUT=30
+
+# build_prepare_wait_script <party-id> — a self-contained remote script that:
+#  1. computes this party's next contiguous command sequence number by
+#     counting its own numerically-named event files (async-* events use a
+#     disjoint, non-numeric filename and never consume a sequence — see
+#     write_async_event/is_async_lifecycle_event in standing_control.rs),
+#  2. atomically publishes the prepare command under that sequence,
+#  3. waits for the matching ack event (Preparing or Rejected),
+#  4. if accepted, waits for the async ready/failed/cancelled event.
+# Delivered via `python3 - <<'PYEOF'` (quoted heredoc, positional argv) so
+# none of the remote script's own `$`/backtick/quote characters need any
+# escaping for the layer that builds this text.
+build_prepare_wait_script() {
+    python3 - "$1" "$PAYLOAD" "$EXECUTION_ID" "$ACK_TIMEOUT" "$COORDINATION_TIMEOUT" <<'PYEOF'
+import sys
+party_id, payload, execution_id, ack_timeout, ready_timeout = sys.argv[1:6]
+events = f"/home/ec2-user/standing/control/events/party{party_id}"
+commands = "/home/ec2-user/standing/control/commands"
+script = f"""set -e
+EVENTS={events}
+COMMANDS={commands}
+mkdir -p "$EVENTS" "$COMMANDS"
+NEXT=$(( $(ls -1 "$EVENTS" 2>/dev/null | grep -vc '^async-' || true) + 1 ))
+SEQ=$(printf '%020d' "$NEXT")
+TMP="$COMMANDS/.tmp.$$"
+cat > "$TMP" <<'STOFFEL_PAYLOAD_EOF'
+{payload}
+STOFFEL_PAYLOAD_EOF
+mv "$TMP" "$COMMANDS/$SEQ.json"
+ACK="$EVENTS/$SEQ.json"
+DEADLINE=$(( $(date +%s) + {ack_timeout} ))
+while [ ! -f "$ACK" ]; do
+  if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+    echo "ERROR: no acknowledgement for command $SEQ within {ack_timeout}s" >&2
+    exit 3
+  fi
+  sleep 0.2
+done
+cat "$ACK"
+if ! grep -q '"outcome":"event"' "$ACK"; then
+  exit 2
+fi
+READY="$EVENTS/async-{execution_id}-ready.json"
+FAILED="$EVENTS/async-{execution_id}-failed.json"
+CANCELLED="$EVENTS/async-{execution_id}-cancelled.json"
+DEADLINE=$(( $(date +%s) + {ready_timeout} ))
+while :; do
+  if [ -f "$READY" ]; then echo '---READY---'; cat "$READY"; exit 0; fi
+  if [ -f "$FAILED" ]; then echo '---FAILED---'; cat "$FAILED"; exit 4; fi
+  if [ -f "$CANCELLED" ]; then echo '---CANCELLED---'; cat "$CANCELLED"; exit 5; fi
+  if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+    echo "ERROR: execution {execution_id} did not reach ready/failed/cancelled within {ready_timeout}s" >&2
+    exit 6
+  fi
+  sleep 0.2
+done
+"""
+sys.stdout.write(script)
+PYEOF
+}
+
+OUTDIR=$(mktemp -d)
+OUTER_TIMEOUT=$((ACK_TIMEOUT + COORDINATION_TIMEOUT + 60))
+
+IDX=0
+while [ "$IDX" -le "$LAST_PARTY" ]; do
+    eval "REGION=\$PARTY${IDX}_REGION"
+    eval "INSTANCE=\$PARTY${IDX}_INSTANCE"
+    SCRIPT=$(mktemp)
+    build_prepare_wait_script "$IDX" > "$SCRIPT"
+    CMD_ID=$(send_ssm "$REGION" "$INSTANCE" "$SCRIPT")
+    rm -f "$SCRIPT"
+    eval "CMD_ID_$IDX=\$CMD_ID"
+    echo "  party${IDX} ($REGION) command: $CMD_ID"
+    IDX=$((IDX + 1))
+done
+
+IDX=0
+while [ "$IDX" -le "$LAST_PARTY" ]; do
+    eval "REGION=\$PARTY${IDX}_REGION"
+    eval "INSTANCE=\$PARTY${IDX}_INSTANCE"
+    eval "CMD_ID=\$CMD_ID_$IDX"
+    (
+        wait_ssm "$REGION" "$INSTANCE" "$CMD_ID" "party${IDX} prepare" "$OUTER_TIMEOUT" > "$OUTDIR/party${IDX}.out" 2> "$OUTDIR/party${IDX}.err"
+    ) &
+    eval "WAIT_PID_$IDX=\$!"
+    IDX=$((IDX + 1))
+done
+
+FAILED=0
+IDX=0
+while [ "$IDX" -le "$LAST_PARTY" ]; do
+    eval "PID=\$WAIT_PID_$IDX"
+    if wait "$PID"; then
+        echo "  party${IDX}: ready"
+    else
+        FAILED=1
+        echo "  party${IDX}: FAILED" >&2
+        sed 's/^/    /' "$OUTDIR/party${IDX}.err" "$OUTDIR/party${IDX}.out" >&2 2>/dev/null
+    fi
+    IDX=$((IDX + 1))
+done
+
+if [ "$FAILED" -ne 0 ]; then
+    echo "Admission failed on at least one party — cancelling execution $EXECUTION_ID on every party (best-effort)." >&2
+    IDX=0
+    while [ "$IDX" -le "$LAST_PARTY" ]; do
+        "$(dirname "$0")/standing-cancel" "$EXECUTION_ID" --party "$IDX" >/dev/null 2>&1 &
+        IDX=$((IDX + 1))
+    done
+    wait
+    rm -rf "$OUTDIR"
+    exit 1
+fi
+rm -rf "$OUTDIR"
+
+# --- client-env.sh: identical shape to what run-nodes has always written,
+# so ./run-client works completely unchanged. ---
+{
+    echo "#!/bin/sh"
+    echo "COORD_PUBLIC_IP=$COORD_PUBLIC_IP"
+    echo "PARTY0_PUBLIC_IP=$PARTY0_PUBLIC_IP"
+    echo "EXECUTION_ID=$EXECUTION_ID"
+    IDX=1
+    while [ "$IDX" -le "$LAST_PARTY" ]; do
+        eval "IP=\$PARTY${IDX}_PUBLIC_IP"
+        echo "PARTY${IDX}_PUBLIC_IP=$IP"
+        IDX=$((IDX + 1))
+    done
+} > "$(dirname "$0")/client-env.sh"
+
+echo ""
+echo "Execution ${EXECUTION_ID} is ready on all ${NUM_PARTIES} parties."
+echo "Wrote client-env.sh — run './run-client <client_id> <inputs>' as usual."
+echo "Cancel it early with: ./standing-cancel ${EXECUTION_ID}"
