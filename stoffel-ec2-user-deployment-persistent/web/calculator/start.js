@@ -191,7 +191,7 @@ loadClientsButton.addEventListener("click", async () => {
 function resolvedEndpoints(status) {
   // Prefer the hosted site's own config.json (fixed Elastic IPs, identical for every
   // execution - see aws-deployment/stoffel-ec2-user-deployment-persistent's app.py
-  // _add_web_site) over the admission response's endpoints field, falling back to
+  // _add_web_deployment) over the admission response's endpoints field, falling back to
   // the latter only when this page isn't served with a config.json at all.
   const endpoints = hostedConfig?.endpoints || status.endpoints || {};
   const required = [
@@ -426,7 +426,7 @@ async function cancelActiveCalculation() {
 // config.json only exists when this page is served from the
 // stoffel-ec2-user-deployment-persistent CDK stack's own hosted site, under shared/ next to
 // this calculator/ folder (see
-// that repo's app.py _add_web_site/BucketDeployment) - it never exists for
+// that repo's app.py _add_web_deployment/BucketDeployment) - it never exists for
 // this copy or any other way of serving it, so a missing file (or any other
 // fetch failure) is expected, not an error: leave the field for the operator
 // to fill in by hand, same as before this existed. Its endpoints are read by

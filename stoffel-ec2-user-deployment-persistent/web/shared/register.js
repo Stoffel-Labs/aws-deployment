@@ -124,7 +124,7 @@ button.addEventListener("click", async () => {
   try {
     const payload = await registerDevice(token, apiUrl, label);
     setStatus("Registered", "ready");
-    result.textContent = `Registered as ${payload.client_name}. You can close this page - the operator will let you know when an election is ready.`;
+    result.textContent = `Registered as ${payload.client_name}. You can close this page - the operator will let you know when it's ready.`;
   } catch (error) {
     console.error(error);
     setStatus("Registration failed", "error");
