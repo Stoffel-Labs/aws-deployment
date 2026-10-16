@@ -1,0 +1,308 @@
+#!/bin/sh
+set -e
+
+usage() {
+    echo "Usage: $0 [log-env-file] [output-csv]" >&2
+    echo "  Reads task/log info from log-env.sh (written by ./run-nodes) and" >&2
+    echo "  aggregates each task's full-mesh ping output into an RTT matrix," >&2
+    echo "  written as CSV with a header row of name/region (e.g. coord/us-east-1)." >&2
+    echo "  Row/column 0 is the coordinator, row/column i+1 is" >&2
+    echo "  node i. (default log-env-file: log-env.sh, default output: ping-matrix.csv)" >&2
+    echo "" >&2
+    echo "  In addition, pulls every node's PP_SECS/EXEC_SECS lines" >&2
+    echo "  (already present in the same logs, since every node prints its" >&2
+    echo "  benchmark lines before exiting, same as the ping lines) and reports" >&2
+    echo "  min/max/average preprocessing and execution time across nodes." >&2
+    echo "" >&2
+    echo "  Also reports the duration of each run stage (Preprocessing," >&2
+    echo "  InputMaskReservation, InputCollection, MPCExecution," >&2
+    echo "  OutputDistribution), computed from the coordinator's BENCH_ROUND" >&2
+    echo "  timestamps." >&2
+    echo "" >&2
+    echo "  Unlike stoffel-ec2-cross-region-deployment's get-results, this does NOT" >&2
+    echo "  fetch bpftrace profiles: ECS Fargate tasks cannot run in --privileged" >&2
+    echo "  mode or share the host PID namespace, both of which bpftrace's kprobe/" >&2
+    echo "  uprobe attachment and ustack symbol resolution require, so eBPF-based" >&2
+    echo "  profiling (--input-path-profile, make-flamegraph) has no port here." >&2
+    exit 1
+}
+
+case "$1" in -h|--help) usage ;; esac
+
+LOG_ENV="${1:-log-env.sh}"
+OUT_CSV="${2:-ping-matrix.csv}"
+
+[ -f "$LOG_ENV" ] || { echo "ERROR: $LOG_ENV not found. Run ./run-nodes first." >&2; exit 1; }
+. "$LOG_ENV"
+
+[ -n "$COORD_LOG_GROUP" ] || { echo "ERROR: COORD_LOG_GROUP not set in $LOG_ENV" >&2; exit 1; }
+[ -n "$COORD_CLUSTER" ] || { echo "ERROR: COORD_CLUSTER not set in $LOG_ENV" >&2; exit 1; }
+
+# wait_for_task <cluster> <region> <task-arn> — `aws ecs wait tasks-stopped`
+# blocks until the party task's Container has exited, which is when its
+# final ping / BENCH_PP_SECS / BENCH_EXEC_SECS lines are guaranteed to
+# already be in CloudWatch. Only called for party tasks, not the
+# coordinator's — see the note where it's invoked.
+wait_for_task() {
+    CLUSTER="$1"; REGION="$2"; TASK_ARN="$3"
+    aws ecs wait tasks-stopped --cluster "$CLUSTER" --region "$REGION" --tasks "$TASK_ARN" 2>/dev/null || \
+        echo "WARNING: still waiting on $TASK_ARN ($REGION) past the default wait budget" >&2
+}
+
+echo "Waiting for all party tasks to stop (so log output is complete)..."
+# The coordinator's task is intentionally excluded here — see app.py's
+# entry_point / ping-matrix's matching comment for why it doesn't exit
+# per-run. Every party already pings the coordinator, and the matrix builder
+# falls back to that reverse reading for the coord column/row.
+WAIT_PIDS=""
+IDX=0
+while [ "$IDX" -le 9 ]; do
+    eval "TASK_ARN=\$PARTY${IDX}_TASK_ARN"
+    if [ -n "$TASK_ARN" ]; then
+        eval "CLUSTER=\$PARTY${IDX}_CLUSTER"
+        eval "REGION=\$PARTY${IDX}_REGION"
+        wait_for_task "$CLUSTER" "$REGION" "$TASK_ARN" &
+        WAIT_PIDS="$WAIT_PIDS $!"
+    fi
+    IDX=$((IDX + 1))
+done
+for PID in $WAIT_PIDS; do
+    wait "$PID"
+done
+
+RAW=$(mktemp)
+trap 'rm -f "$RAW"' EXIT
+
+# Pull every log line from a stream (paginating through get-log-events) and
+# tag each one with the entity name it came from, e.g. "coord\t<message>".
+fetch_stream() {
+    LABEL="$1"
+    REGION="$2"
+    LOG_GROUP="$3"
+    STREAM="$4"
+    TOKEN=""
+    while :; do
+        if [ -z "$TOKEN" ]; then
+            PAGE=$(aws logs get-log-events --region "$REGION" --log-group-name "$LOG_GROUP" --log-stream-name "$STREAM" \
+                --start-from-head --limit 10000 --output json)
+        else
+            PAGE=$(aws logs get-log-events --region "$REGION" --log-group-name "$LOG_GROUP" --log-stream-name "$STREAM" \
+                --start-from-head --limit 10000 --next-token "$TOKEN" --output json)
+        fi
+        # printf, not echo: /bin/sh's echo (bash in POSIX mode on macOS)
+        # interprets backslash escapes by default, which mangles backslashes
+        # already present in the JSON (e.g. escaped quotes inside a node's
+        # panic message) before python ever sees it.
+        printf '%s\n' "$PAGE" | python3 -c "
+import json, sys
+# strict=False: CloudWatch stores raw ANSI escape codes (from colored node
+# logs) verbatim, and the AWS CLI's JSON output doesn't escape them, so the
+# message field can contain literal control characters that strict JSON
+# forbids.
+data = json.load(sys.stdin, strict=False)
+for e in data['events']:
+    print('$LABEL\t' + e['message'])
+" >> "$RAW"
+        NEXT=$(printf '%s\n' "$PAGE" | python3 -c "import json,sys; print(json.load(sys.stdin, strict=False).get('nextForwardToken',''))")
+        COUNT=$(printf '%s\n' "$PAGE" | python3 -c "import json,sys; print(len(json.load(sys.stdin, strict=False)['events']))")
+        [ "$COUNT" = "0" ] && break
+        [ "$NEXT" = "$TOKEN" ] && break
+        TOKEN="$NEXT"
+    done
+}
+
+echo "Fetching log lines..."
+echo "  coordinator..."
+fetch_stream "coord" "$COORD_REGION" "$COORD_LOG_GROUP" "$COORD_LOG_STREAM"
+
+IDX=0
+while [ "$IDX" -le 9 ]; do
+    eval "STREAM=\$PARTY${IDX}_LOG_STREAM"
+    if [ -n "$STREAM" ]; then
+        eval "REGION=\$PARTY${IDX}_REGION"
+        eval "LOG_GROUP=\$PARTY${IDX}_LOG_GROUP"
+        echo "  node${IDX}..."
+        fetch_stream "node${IDX}" "$REGION" "$LOG_GROUP" "$STREAM"
+    fi
+    IDX=$((IDX + 1))
+done
+
+# log-env.sh assigns COORD_REGION/PARTY<i>_REGION as plain (non-exported)
+# shell vars, so they wouldn't reach the python3 subprocess's environment —
+# collect them into a "name=region" list and pass it as an argument instead.
+REGIONS="coord=$COORD_REGION"
+IDX=0
+while [ "$IDX" -le 9 ]; do
+    eval "R=\$PARTY${IDX}_REGION"
+    [ -n "$R" ] && REGIONS="$REGIONS node${IDX}=$R"
+    IDX=$((IDX + 1))
+done
+
+python3 -c "
+import csv, re, sys
+
+entries = []  # (source, message)
+with open(sys.argv[2]) as f:
+    for line in f:
+        source, _, message = line.rstrip('\n').partition('\t')
+        if source:
+            entries.append((source, message))
+
+node_indices = sorted(
+    {int(m.group(1)) for src, _ in entries if (m := re.fullmatch(r'node(\d+)', src))}
+)
+entities = ['coord'] + [f'node{i}' for i in node_indices]
+
+region_map = dict(pair.split('=', 1) for pair in sys.argv[3].split() if '=' in pair)
+header = [f'{e}/{region_map.get(e, \"\")}' for e in entities]
+
+# Each task's entry_point echoes 'Pinging <name>...' using the same
+# 'coord'/'nodeN' names read from the address book run-nodes published to
+# S3, so no name mapping is needed.
+def normalize_target(target):
+    return target if target == 'coord' or re.fullmatch(r'node\d+', target) else None
+
+rtts = {}  # (source, target) -> rtt ms
+pending_target = None
+for source, message in entries:
+    m = re.match(r'Pinging (.+)\.\.\.$', message)
+    if m:
+        pending_target = normalize_target(m.group(1))
+        continue
+    m = re.search(r'rtt min/avg/max/mdev = [\d.]+/([\d.]+)/[\d.]+/[\d.]+ ms', message)
+    if m and pending_target:
+        rtts[(source, pending_target)] = float(m.group(1))
+        pending_target = None
+
+def cell(i, j):
+    if i == j:
+        return ''
+    rtt = rtts.get((entities[i], entities[j]))
+    return f'{rtt:.3f}' if rtt is not None else ''
+
+# PP_SECS/EXEC_SECS are printed per node, right before the container exits
+# (see stoffel-run.rs), same as the ping lines — so they're already in the
+# log lines fetched above, no extra AWS calls needed. A node can log more
+# than one of either line (e.g. multiple preprocessing/execution rounds);
+# take the last one.
+pp_secs = {}
+exec_secs = {}
+for source, message in entries:
+    if not re.fullmatch(r'node\d+', source):
+        continue
+    m = re.search(r'MPC preprocessing complete! PP_SECS: (\S+)', message)
+    if m:
+        try:
+            pp_secs[source] = float(m.group(1))
+        except ValueError:
+            pass
+    m = re.search(r'online VM execution complete! EXEC_SECS: (\S+)', message)
+    if m:
+        try:
+            exec_secs[source] = float(m.group(1))
+        except ValueError:
+            pass
+
+# The coordinator prints one BENCH_ROUND line per stage of the run, each
+# tagged with a millisecond epoch timestamp (see off_chain.rs). Same fixed
+# stage order used by the sibling run-exp script; a stage's duration is the
+# gap between its timestamp and the next stage's. If a stage name appears
+# more than once (e.g. a retried run), take its last occurrence, same as
+# pp_secs/exec_secs above.
+ROUND_NAMES = ['Preprocessing', 'InputMaskReservation', 'InputCollection',
+               'MPCExecution', 'OutputDistribution', 'ProgramFinished']
+round_ts = {}
+for source, message in entries:
+    if source != 'coord':
+        continue
+    m = re.search(r'BENCH_ROUND: (\w+) ts=(\d+)', message)
+    if m and m.group(1) in ROUND_NAMES:
+        round_ts[m.group(1)] = int(m.group(2))
+
+# Only stages that actually logged a timestamp participate; a duration is
+# the gap between a present stage and the *next present* stage (not
+# necessarily its immediate neighbor in ROUND_NAMES), so missing stages in
+# the middle don't blank out every duration around them. When a stage is
+# skipped this way, the duration attributed to the stage before it also
+# covers whatever time the skipped stage(s) took.
+present_names = [name for name in ROUND_NAMES if name in round_ts]
+round_durations = {}
+for name, next_name in zip(present_names, present_names[1:]):
+    round_durations[name] = (round_ts[next_name] - round_ts[name]) / 1000.0
+
+with open(sys.argv[1], 'w', newline='') as f:
+    writer = csv.writer(f)
+    writer.writerow(header)
+    for i in range(len(entities)):
+        writer.writerow([cell(i, j) for j in range(len(entities))])
+    # Exclude the coordinator (row/column 0) so min/max/avg reflect only
+    # inter-party RTTs, not party<->coordinator RTTs.
+    values = [rtt for (src, tgt), rtt in rtts.items() if src != 'coord' and tgt != 'coord']
+    writer.writerow([])
+    writer.writerow(['min', f'{min(values):.3f}' if values else ''])
+    writer.writerow(['max', f'{max(values):.3f}' if values else ''])
+    writer.writerow(['average', f'{sum(values) / len(values):.3f}' if values else ''])
+
+    writer.writerow([])
+    writer.writerow(['node'] + [f'node{i}' for i in node_indices])
+    writer.writerow(['pp_secs'] + [f'{pp_secs[f\"node{i}\"]:.3f}' if f'node{i}' in pp_secs else '' for i in node_indices])
+    writer.writerow(['exec_secs'] + [f'{exec_secs[f\"node{i}\"]:.3f}' if f'node{i}' in exec_secs else '' for i in node_indices])
+
+    pp_values = list(pp_secs.values())
+    exec_values = list(exec_secs.values())
+    writer.writerow([])
+    writer.writerow(['', 'min', 'max', 'average'])
+    writer.writerow(['pp_secs',
+                      f'{min(pp_values):.3f}' if pp_values else '',
+                      f'{max(pp_values):.3f}' if pp_values else '',
+                      f'{sum(pp_values) / len(pp_values):.3f}' if pp_values else ''])
+    writer.writerow(['exec_secs',
+                      f'{min(exec_values):.3f}' if exec_values else '',
+                      f'{max(exec_values):.3f}' if exec_values else '',
+                      f'{sum(exec_values) / len(exec_values):.3f}' if exec_values else ''])
+
+    writer.writerow([])
+    writer.writerow(['round', 'duration_secs'])
+    for name in ROUND_NAMES[:-1]:
+        writer.writerow([name, f'{round_durations[name]:.3f}' if name in round_durations else ''])
+
+print(f'Wrote {len(entities)}x{len(entities)} RTT matrix and {len(node_indices)}-node benchmark stats to {sys.argv[1]}')
+
+missing_pp = [f'node{i}' for i in node_indices if f'node{i}' not in pp_secs]
+missing_exec = [f'node{i}' for i in node_indices if f'node{i}' not in exec_secs]
+if missing_pp:
+    print(f'WARNING: no PP_SECS found for: {\", \".join(missing_pp)}', file=sys.stderr)
+if missing_exec:
+    print(f'WARNING: no EXEC_SECS found for: {\", \".join(missing_exec)}', file=sys.stderr)
+
+missing_rounds = [name for name in ROUND_NAMES if name not in round_ts]
+if missing_rounds:
+    print(f'WARNING: no BENCH_ROUND timestamp found for: {\", \".join(missing_rounds)}', file=sys.stderr)
+
+print('')
+print('RTT across nodes:')
+if values:
+    print(f'  min: {min(values):.3f}ms  max: {max(values):.3f}ms  avg: {sum(values) / len(values):.3f}ms  (n={len(values)})')
+else:
+    print('  no RTT values found')
+
+print('Preprocessing time (PP_SECS) across nodes:')
+if pp_values:
+    print(f'  min: {min(pp_values):.3f}s  max: {max(pp_values):.3f}s  avg: {sum(pp_values) / len(pp_values):.3f}s  (n={len(pp_values)})')
+else:
+    print('  no PP_SECS values found')
+
+print('Execution time (EXEC_SECS) across nodes:')
+if exec_values:
+    print(f'  min: {min(exec_values):.3f}s  max: {max(exec_values):.3f}s  avg: {sum(exec_values) / len(exec_values):.3f}s  (n={len(exec_values)})')
+else:
+    print('  no EXEC_SECS values found')
+
+print('Round durations (coordinator BENCH_ROUND timestamps):')
+if round_durations:
+    for name in ROUND_NAMES[:-1]:
+        if name in round_durations:
+            print(f'  {name}: {round_durations[name]:.3f}s')
+else:
+    print('  no BENCH_ROUND timestamps found')
+" "$OUT_CSV" "$RAW" "$REGIONS"

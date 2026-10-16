@@ -1,0 +1,150 @@
+#!/bin/sh
+# Start the cross-region cluster and run N clients sequentially.
+# The i-th client (0-indexed) is invoked as:
+#   run-client i "i,i,...,i" i*COUNT
+# where "i,i,...,i" repeats i COUNT times (COUNT = --client-input-count, default 1)
+# and the reserved client-index is the start of that client's block of COUNT
+# input slots.
+#
+# N is passed to run-nodes as --n-input-clients and COUNT as
+# --client-input-count, so run-nodes can build the same expected-clients
+# list (capped to the first N client certs in ../ids) and derive the same
+# input total (N * COUNT) that the coordinator and parties are started
+# expecting.
+#
+# --num-parties/--threshold (same defaults as run-nodes and run-client:
+# 4/1) are passed through to both run-nodes and every run-client invocation,
+# so the clients always dial the same topology the cluster was actually
+# started with. Any other options (--backend, --curve) are passed through
+# unchanged to run-nodes.
+#
+# Every run is a fresh one-off execution (see run-nodes); run-nodes writes
+# the execution ID it used for the coordinator/parties into client-env.sh,
+# and run-client defaults to it from there, so no --execution-id needs to
+# be passed here.
+#
+# --fargate runs each client as a one-off ECS Fargate task (via
+# run-client-fargate) instead of locally (via run-client). Same topology,
+# same client-env.sh -- only where the client process runs changes. See
+# run-client-fargate for its extra prerequisites (StoffelClientStack must
+# be deployed).
+#
+# In --fargate mode the "i,i,...,i" input list above is never actually
+# materialized here: it's shipped to run-client-fargate as the compact pair
+# (i, COUNT) and expanded inside the container by entrypoint.sh, since a
+# fully expanded list at large COUNT can exceed ECS RunTask's 8192-byte
+# --overrides size limit.
+#
+# Usage: ./run-with-clients <program.stflb> <N> [--client-input-count <n>] [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>] [--fargate]
+#   e.g. ./run-with-clients client_mul.stflb 4 --client-input-count 3 --num-parties 4 --threshold 1
+#   e.g. ./run-with-clients client_mul.stflb 4 --fargate
+
+set -e
+
+usage() { echo "Usage: $0 <program.stflb> <N> [--client-input-count <n>] [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>] [--fargate]" >&2; exit 1; }
+
+PROGRAM="${1:?$(usage)}"; shift
+N="${1:?$(usage)}"; shift
+
+CLIENT_INPUT_COUNT=1
+NUM_PARTIES=4
+THRESHOLD=1
+FARGATE=0
+REST_COUNT=$#
+i=0
+while [ "$i" -lt "$REST_COUNT" ]; do
+    case "$1" in
+        --client-input-count) CLIENT_INPUT_COUNT="$2"; shift 2; i=$((i + 2)) ;;
+        --num-parties) NUM_PARTIES="$2"; set -- "$@" "$1" "$2"; shift 2; i=$((i + 2)) ;;
+        --threshold) THRESHOLD="$2"; set -- "$@" "$1" "$2"; shift 2; i=$((i + 2)) ;;
+        --fargate) FARGATE=1; shift; i=$((i + 1)) ;;
+        *) set -- "$@" "$1"; shift; i=$((i + 1)) ;;
+    esac
+done
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+
+if [ "$FARGATE" -eq 1 ]; then
+    RUN_CLIENT="$DIR/run-client-fargate"
+else
+    RUN_CLIENT="$DIR/run-client"
+fi
+
+"$DIR/run-nodes" "$PROGRAM" --n-input-clients "$N" --client-input-count "$CLIENT_INPUT_COUNT" "$@"
+
+if [ "$FARGATE" -eq 1 ]; then
+    # Resolve StoffelClientStack's outputs once here and export them for
+    # every backgrounded run-client-fargate below to inherit, instead of
+    # each of the N clients re-resolving them itself: N concurrent
+    # DescribeStacks bursts (5 calls per client) throttles fast once N
+    # gets into the dozens.
+    . "$DIR/regions"
+
+    get_output() {
+        aws cloudformation describe-stacks --stack-name "$1" --region "$2" \
+            --query "Stacks[0].Outputs[?OutputKey=='$3'].OutputValue" \
+            --output text
+    }
+
+    CLIENT_STACK="StoffelClientStack"
+    echo "Resolving $CLIENT_STACK outputs once for all $N clients..."
+    STOFFEL_CLIENT_CLUSTER=$(get_output "$CLIENT_STACK" "$COORD_REGION" ClusterName)
+    STOFFEL_CLIENT_TASKDEF=$(get_output "$CLIENT_STACK" "$COORD_REGION" ClientTaskDef)
+    STOFFEL_CLIENT_SG=$(get_output "$CLIENT_STACK" "$COORD_REGION" SecurityGroupId)
+    STOFFEL_CLIENT_SUBNETS=$(get_output "$CLIENT_STACK" "$COORD_REGION" SubnetIds)
+    STOFFEL_CLIENT_LOG_GROUP=$(get_output "$CLIENT_STACK" "$COORD_REGION" LogGroupName)
+
+    if [ -z "$STOFFEL_CLIENT_CLUSTER" ] || [ "$STOFFEL_CLIENT_CLUSTER" = "None" ]; then
+        echo "ERROR: could not resolve $CLIENT_STACK outputs in $COORD_REGION — has it been deployed?" >&2
+        echo "  Deploy it with: cdk deploy StoffelClientStack (or cdk deploy \"Stoffel*\")" >&2
+        exit 1
+    fi
+
+    export STOFFEL_CLIENT_CLUSTER STOFFEL_CLIENT_TASKDEF STOFFEL_CLIENT_SG STOFFEL_CLIENT_SUBNETS STOFFEL_CLIENT_LOG_GROUP
+fi
+
+# Each client's stdout+stderr (including its "[client slot N] reserving/waiting/
+# submitting" phase markers) is timestamped to the millisecond and captured to
+# its own file, so a slow round (e.g. InputCollection) can be attributed to a
+# phase -- reservation, node mask-share fetch/reconstruction, or the final
+# submit RPC -- instead of only seeing the round's total duration.
+#
+# RUN_TS comes from run-env.sh, written by the run-nodes call above, so this
+# run's client-logs/<RUN_TS>/ shares its timestamp with the same run's
+# logs/<RUN_TS>.txt (written on the *next* run-nodes invocation) and
+# profiles/<RUN_TS>/ (written by get-results) -- all three then identify the
+# same run.
+. "$DIR/run-env.sh"
+CLIENT_LOG_DIR="$DIR/client-logs/$RUN_TS"
+mkdir -p "$CLIENT_LOG_DIR"
+echo "Client logs: $CLIENT_LOG_DIR/client<i>.log"
+
+i=0
+while [ "$i" -lt "$N" ]; do
+    if [ "$FARGATE" -eq 1 ]; then
+        # Pass the (repeated value, count) pair rather than a pre-expanded
+        # comma-separated inputs string: at a large --client-input-count
+        # that string can exceed ECS RunTask's 8192-byte container-overrides
+        # limit. run-client-fargate ships the compact pair instead and lets
+        # entrypoint.sh expand it locally inside the container.
+        CLIENT_ARGS="--input-value $i --input-count $CLIENT_INPUT_COUNT --client-index $((i * CLIENT_INPUT_COUNT))"
+    else
+        INPUTS=""
+        j=0
+        while [ "$j" -lt "$CLIENT_INPUT_COUNT" ]; do
+            INPUTS="${INPUTS:+$INPUTS,}$i"
+            j=$((j + 1))
+        done
+        CLIENT_ARGS="$INPUTS $((i * CLIENT_INPUT_COUNT))"
+    fi
+    "$RUN_CLIENT" "$i" $CLIENT_ARGS --num-parties "$NUM_PARTIES" --threshold "$THRESHOLD" --outputs 0 \
+        2>&1 | CLIENT_LOG_FILE="$CLIENT_LOG_DIR/client$i.log" perl -MTime::HiRes=gettimeofday -ne '
+            BEGIN { open($fh, ">", $ENV{CLIENT_LOG_FILE}) or die $!; $fh->autoflush(1); }
+            ($s, $us) = gettimeofday();
+            @t = localtime($s);
+            printf $fh ("%02d:%02d:%02d.%03d %s", $t[2], $t[1], $t[0], $us / 1000, $_);
+            print;
+        ' &
+    echo "Started client $i"
+    i=$((i + 1))
+done

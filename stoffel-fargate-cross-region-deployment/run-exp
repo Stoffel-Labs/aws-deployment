@@ -2,6 +2,7 @@
 set -e
 
 . "$(dirname "$0")/regions"
+. "$(dirname "$0")/ecs-helpers"
 
 PROGRAM="${1:?Usage: $0 <program-filename> [n-iterations]}"
 N_ITER="${2:-1}"
@@ -21,6 +22,16 @@ if ! aws s3api head-object --region "$COORD_REGION" --bucket "$BUCKET" --key "$(
     echo "  Run: ./upload-program $PROGRAM" >&2
     exit 1
 fi
+
+# wait_for_task <cluster> <region> <task-arn> — same mechanism as
+# ping-matrix: `aws ecs wait tasks-stopped` blocks until the party task's
+# Container has exited, so once it returns, every log line (including
+# PEAK_MEM_BYTES / BENCH_* markers) is already in CloudWatch.
+wait_for_task() {
+    CLUSTER="$1"; REGION="$2"; TASK_ARN="$3"
+    aws ecs wait tasks-stopped --cluster "$CLUSTER" --region "$REGION" --tasks "$TASK_ARN" 2>/dev/null || \
+        echo "WARNING: still waiting on $TASK_ARN ($REGION) past the default wait budget" >&2
+}
 
 for i in $(seq 1 $N_ITER); do
     echo "=== Iteration $i ==="
@@ -50,13 +61,17 @@ for i in $(seq 1 $N_ITER); do
     wait $PID0
     wait $PID1
 
-    echo "Waiting for node tasks to stop..."
-    aws ecs wait tasks-stopped --region "$COORD_REGION" --cluster "$COORD_CLUSTER" --tasks "$COORD_TASK_ARN"
+    echo "Waiting for party tasks to stop..."
+    WAIT_PIDS=""
     for j in $ACTIVE_PARTIES; do
-        eval "REGION=\$PARTY${j}_REGION"
         eval "CLUSTER=\$PARTY${j}_CLUSTER"
-        eval "ARN=\$PARTY${j}_TASK_ARN"
-        aws ecs wait tasks-stopped --region "$REGION" --cluster "$CLUSTER" --tasks "$ARN"
+        eval "REGION=\$PARTY${j}_REGION"
+        eval "TASK_ARN=\$PARTY${j}_TASK_ARN"
+        wait_for_task "$CLUSTER" "$REGION" "$TASK_ARN" &
+        WAIT_PIDS="$WAIT_PIDS $!"
+    done
+    for PID in $WAIT_PIDS; do
+        wait "$PID"
     done
 
     row="$i"

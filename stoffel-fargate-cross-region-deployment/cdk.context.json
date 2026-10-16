@@ -62,29 +62,19 @@
     "eu-west-3b",
     "eu-west-3c"
   ],
-  "availability-zones:account=304931607458:region=eu-central-2": [
-    "eu-central-2a",
-    "eu-central-2b",
-    "eu-central-2c"
-  ],
   "availability-zones:account=304931607458:region=eu-north-1": [
     "eu-north-1a",
     "eu-north-1b",
     "eu-north-1c"
   ],
-  "availability-zones:account=304931607458:region=eu-south-1": [
-    "eu-south-1a",
-    "eu-south-1b",
-    "eu-south-1c"
+  "availability-zones:account=304931607458:region=sa-east-1": [
+    "sa-east-1a",
+    "sa-east-1b",
+    "sa-east-1c"
   ],
   "availability-zones:account=304931607458:region=eu-south-2": [
     "eu-south-2a",
     "eu-south-2b",
     "eu-south-2c"
-  ],
-  "availability-zones:account=304931607458:region=sa-east-1": [
-    "sa-east-1a",
-    "sa-east-1b",
-    "sa-east-1c"
   ]
 }

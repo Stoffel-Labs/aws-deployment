@@ -1,8 +1,10 @@
 #!/bin/sh
 # Upload the ids/ directory (identity certs/keys) to the shared S3 bucket
-# that every party's IdsDownloader init container syncs from at task start.
-# Unlike programs, the ids tree doesn't change per run-nodes invocation —
-# upload it once (and again whenever certs/keys are rotated).
+# that every coordinator/party/client task's IdsDownloader init container
+# pulls from on every run (see app.py). Unlike programs, the ids tree
+# doesn't change per run-nodes invocation — upload it once (and again
+# whenever certs/keys are rotated); the next run-nodes invocation picks up
+# the new ids automatically, since every task downloads them fresh.
 set -e
 
 . "$(dirname "$0")/regions"
@@ -29,4 +31,4 @@ fi
 
 echo "Uploading $LOCAL_DIR/ to s3://$BUCKET/ids/ ..."
 aws s3 sync "$LOCAL_DIR" "s3://$BUCKET/ids" --region "$COORD_REGION"
-echo "Done."
+echo "Done. Every task launched by the next ./run-nodes will pick this up."

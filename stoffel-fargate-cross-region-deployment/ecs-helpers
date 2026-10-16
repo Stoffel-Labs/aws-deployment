@@ -1,0 +1,90 @@
+#!/bin/sh
+# Shared AWS/ECS helpers used by run-nodes, cleanup-tasks, and run-exp
+# (ping-matrix/get-results only need the tasks-stopped wait, and keep their
+# own inline copy of it rather than sourcing this, same as the EC2
+# deployment's ping-matrix/get-results keep their own copy of wait_for_container
+# instead of sourcing ssm-helpers). Factored out here the same way
+# stoffel-ec2-cross-region-deployment factors its SSM equivalents into
+# ssm-helpers — this deployment's compute is ECS Fargate tasks instead of
+# long-lived EC2 instances, so "send a command to an instance" becomes
+# "launch/stop/inspect a task" throughout.
+#
+# Source this after `. ./regions`.
+
+# get_output <stack> <region> <output-key>
+get_output() {
+    aws cloudformation describe-stacks --stack-name "$1" --region "$2" \
+        --query "Stacks[0].Outputs[?OutputKey=='$3'].OutputValue" \
+        --output text
+}
+
+# task_public_ip <cluster> <region> <task-arn> — resolves the public IP
+# ECS/Fargate assigned a task's ENI at launch (assignPublicIp=ENABLED, see
+# run-nodes' NETWORK config). There is no Elastic IP here: this address only
+# exists once the task is RUNNING, and disappears again once it stops — see
+# app.py's StoffelCoordinatorStack docstring for why this deployment needs
+# the S3 address-book/AddressWaiter mechanism the EC2 deployment doesn't.
+task_public_ip() {
+    CLUSTER="$1"; REGION="$2"; TASK_ARN="$3"
+    ENI=$(aws ecs describe-tasks --cluster "$CLUSTER" --region "$REGION" --tasks "$TASK_ARN" \
+        --query "tasks[0].attachments[?type=='ElasticNetworkInterface'].details[] | [?name=='networkInterfaceId'].value | [0]" \
+        --output text)
+    if [ -z "$ENI" ] || [ "$ENI" = "None" ]; then
+        return 1
+    fi
+    aws ec2 describe-network-interfaces --region "$REGION" --network-interface-ids "$ENI" \
+        --query 'NetworkInterfaces[0].Association.PublicIp' --output text
+}
+
+# stop_running_tasks <cluster> <region> [<label>] — stops every currently
+# RUNNING task in <cluster>, so a fresh run-nodes invocation always starts
+# from a clean slate instead of leaving a previous run's coordinator/party
+# task(s) still up. Mirrors the EC2 deployment's `docker rm -f {container}`
+# at the top of every build_*_script — the difference is a stale Fargate
+# task isn't just an unused container sitting on an instance you're already
+# paying for, it's a *second* thing you're being billed for, so this matters
+# more here than it does there.
+stop_running_tasks() {
+    CLUSTER="$1"; REGION="$2"; LABEL="${3:-$CLUSTER}"
+    TASKS=$(aws ecs list-tasks --cluster "$CLUSTER" --region "$REGION" --desired-status RUNNING \
+        --query 'taskArns[]' --output text 2>/dev/null)
+    [ -z "$TASKS" ] && return 0
+    echo "  stopping stale task(s) in $LABEL ($REGION)..."
+    for T in $TASKS; do
+        aws ecs stop-task --cluster "$CLUSTER" --region "$REGION" --task "$T" \
+            --reason "superseded by a new run-nodes invocation" >/dev/null 2>&1 || true
+    done
+}
+
+# wait_port <host> <port> <label> [<max-wait-seconds>] — polls (via a plain
+# python3 socket connect, since this needs no extra dependency) until a TCP
+# connection to <host>:<port> succeeds. Used to confirm the coordinator's RPC
+# listener is actually up before returning from --coord-only / full mode —
+# stoffel-run's off-chain coordinator client makes a single connection
+# attempt with no retry, so a client started right after run-nodes returns
+# could otherwise race the coordinator's own startup and fail outright.
+wait_port() {
+    HOST="$1"; PORT="$2"; LABEL="$3"; MAX_WAIT="${4:-60}"
+    ELAPSED=0
+    while :; do
+        if python3 -c "
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(2)
+try:
+    s.connect((sys.argv[1], int(sys.argv[2])))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+" "$HOST" "$PORT" >/dev/null 2>&1; then
+            return 0
+        fi
+        if [ "$ELAPSED" -ge "$MAX_WAIT" ]; then
+            echo "ERROR: $LABEL ($HOST:$PORT) not accepting connections after ${MAX_WAIT}s" >&2
+            exit 1
+        fi
+        sleep 1
+        ELAPSED=$((ELAPSED + 1))
+    done
+}

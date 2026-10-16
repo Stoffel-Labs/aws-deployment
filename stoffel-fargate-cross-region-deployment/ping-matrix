@@ -4,16 +4,10 @@ set -e
 usage() {
     echo "Usage: $0 [log-env-file] [output-csv]" >&2
     echo "  Reads task/log info from log-env.sh (written by ./run-nodes) and" >&2
-    echo "  aggregates each container's full-mesh ping output into an RTT matrix," >&2
+    echo "  aggregates each task's full-mesh ping output into an RTT matrix," >&2
     echo "  written as CSV with a header row of name/region (e.g. coord/us-east-1)." >&2
-    echo "  Row/column 0 is the coordinator, row/column i+1 is node i. Cell (i, j)" >&2
-    echo "  is the RTT row-entity i measured pinging column-entity j, kept distinct" >&2
-    echo "  from (j, i) since routes can be asymmetric." >&2
-    echo "  (default log-env-file: log-env.sh, default output: ping-matrix.csv)" >&2
-    echo "" >&2
-    echo "  The coordinator task never stops on its own, so its ping sweep can't be" >&2
-    echo "  awaited the way party tasks are — this polls its log stream instead," >&2
-    echo "  up to 5 minutes, and warns if the sweep still looks incomplete." >&2
+    echo "  Row/column 0 is the coordinator, row/column i+1 is" >&2
+    echo "  node i. (default log-env-file: log-env.sh, default output: ping-matrix.csv)" >&2
     exit 1
 }
 
@@ -26,25 +20,36 @@ OUT_CSV="${2:-ping-matrix.csv}"
 . "$LOG_ENV"
 
 [ -n "$COORD_LOG_GROUP" ] || { echo "ERROR: COORD_LOG_GROUP not set in $LOG_ENV" >&2; exit 1; }
-[ -n "$COORD_TASK_ARN" ] || { echo "ERROR: COORD_TASK_ARN not set in $LOG_ENV" >&2; exit 1; }
+[ -n "$COORD_CLUSTER" ] || { echo "ERROR: COORD_CLUSTER not set in $LOG_ENV" >&2; exit 1; }
 
-# Each stack (coordinator + one per party region) is its own CloudFormation
-# stack with its own cluster and log group, so waits/fetches all need an
-# explicit --region instead of a single shared CLUSTER/LOG_GROUP. Party tasks
-# run one program and exit, so waiting for them to stop is enough to
-# guarantee their ping output (written by their entry_point right before
-# exit — see app.py) is complete. The coordinator keeps running indefinitely
-# (it stays up to serve further sessions), so it never reaches tasks-stopped;
-# its ping sweep is polled for directly further down instead.
-echo "Waiting for party tasks to stop (so their ping output is complete)..."
+# wait_for_task <cluster> <region> <task-arn> — `aws ecs wait tasks-stopped`
+# blocks until the task's Container has exited (any essential container
+# stopping stops the whole task), which is when its final "Pinging <peer>..."
+# lines are guaranteed to already be in CloudWatch — analogous to
+# stoffel-ec2-cross-region-deployment's `docker wait` over SSM. Only called
+# for party tasks, not the coordinator's — see the note where it's invoked.
+wait_for_task() {
+    CLUSTER="$1"; REGION="$2"; TASK_ARN="$3"
+    aws ecs wait tasks-stopped --cluster "$CLUSTER" --region "$REGION" --tasks "$TASK_ARN" 2>/dev/null || \
+        echo "WARNING: still waiting on $TASK_ARN ($REGION) past the default wait budget" >&2
+}
+
+echo "Waiting for all party tasks to stop (so ping output is complete)..."
+# The coordinator's task is intentionally excluded here: its entry_point
+# (see app.py) treats run-coord as a long-lived server that keeps running
+# after logging "ProgramFinished" — it doesn't exit per-run the way party
+# tasks do (their entry_point pings and exits right after entrypoint.sh
+# returns). Every party already pings the coordinator, and the matrix
+# builder falls back to that reverse reading for the coord column/row, so
+# there's no need to wait on it here.
 WAIT_PIDS=""
 IDX=0
 while [ "$IDX" -le 9 ]; do
     eval "TASK_ARN=\$PARTY${IDX}_TASK_ARN"
     if [ -n "$TASK_ARN" ]; then
-        eval "REGION=\$PARTY${IDX}_REGION"
         eval "CLUSTER=\$PARTY${IDX}_CLUSTER"
-        aws ecs wait tasks-stopped --region "$REGION" --cluster "$CLUSTER" --tasks "$TASK_ARN" &
+        eval "REGION=\$PARTY${IDX}_REGION"
+        wait_for_task "$CLUSTER" "$REGION" "$TASK_ARN" &
         WAIT_PIDS="$WAIT_PIDS $!"
     fi
     IDX=$((IDX + 1))
@@ -57,14 +62,12 @@ RAW=$(mktemp)
 trap 'rm -f "$RAW"' EXIT
 
 # Pull every log line from a stream (paginating through get-log-events) and
-# tag each one with the entity name it came from, e.g. "coord\t<message>",
-# appending to the given output file.
+# tag each one with the entity name it came from, e.g. "coord\t<message>".
 fetch_stream() {
     LABEL="$1"
     REGION="$2"
     LOG_GROUP="$3"
     STREAM="$4"
-    OUTFILE="$5"
     TOKEN=""
     while :; do
         if [ -z "$TOKEN" ]; then
@@ -79,7 +82,7 @@ import json, sys
 data = json.load(sys.stdin)
 for e in data['events']:
     print('$LABEL\t' + e['message'])
-" >> "$OUTFILE"
+" >> "$RAW"
         NEXT=$(echo "$PAGE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('nextForwardToken',''))")
         COUNT=$(echo "$PAGE" | python3 -c "import json,sys; print(len(json.load(sys.stdin)['events']))")
         [ "$COUNT" = "0" ] && break
@@ -89,37 +92,8 @@ for e in data['events']:
 }
 
 echo "Fetching ping log lines..."
-
-# The coordinator pings every active party exactly once (see app.py), so its
-# sweep is done once its log stream has that many "Pinging ..." lines. Since
-# the coordinator task itself never stops, poll for that instead of waiting
-# on task state, capped at 5 minutes.
-set -- $ACTIVE_PARTIES
-EXPECTED_PINGS=$#
-TAB="$(printf '\t')"
-COORD_RAW=$(mktemp)
 echo "  coordinator..."
-# Waiting for the coordinator's ping sweep doesn't make sense right now: the
-# coordinator task never stops on its own, so its post-run ping loop (see
-# app.py) never runs, and this poll would just spin for the full 5 minutes
-# every time. Commented out until the coordinator actually terminates and
-# pings; fetch once instead so the row is simply blank in the meantime.
-# ATTEMPT=0
-# while :; do
-#     : > "$COORD_RAW"
-#     fetch_stream "coord" "$COORD_REGION" "$COORD_LOG_GROUP" "$COORD_LOG_STREAM" "$COORD_RAW"
-#     GOT=$(grep -c -F "coord${TAB}Pinging " "$COORD_RAW") || GOT=0
-#     [ "$GOT" -ge "$EXPECTED_PINGS" ] && break
-#     ATTEMPT=$((ATTEMPT + 1))
-#     if [ "$ATTEMPT" -ge 60 ]; then
-#         echo "WARNING: coordinator ping sweep still incomplete after 5m ($GOT/$EXPECTED_PINGS pings seen) — coord row may have gaps" >&2
-#         break
-#     fi
-#     sleep 5
-# done
-fetch_stream "coord" "$COORD_REGION" "$COORD_LOG_GROUP" "$COORD_LOG_STREAM" "$COORD_RAW"
-cat "$COORD_RAW" >> "$RAW"
-rm -f "$COORD_RAW"
+fetch_stream "coord" "$COORD_REGION" "$COORD_LOG_GROUP" "$COORD_LOG_STREAM"
 
 IDX=0
 while [ "$IDX" -le 9 ]; do
@@ -128,7 +102,7 @@ while [ "$IDX" -le 9 ]; do
         eval "REGION=\$PARTY${IDX}_REGION"
         eval "LOG_GROUP=\$PARTY${IDX}_LOG_GROUP"
         echo "  node${IDX}..."
-        fetch_stream "node${IDX}" "$REGION" "$LOG_GROUP" "$STREAM" "$RAW"
+        fetch_stream "node${IDX}" "$REGION" "$LOG_GROUP" "$STREAM"
     fi
     IDX=$((IDX + 1))
 done
@@ -162,13 +136,13 @@ entities = ['coord'] + [f'node{i}' for i in node_indices]
 region_map = dict(pair.split('=', 1) for pair in sys.argv[3].split() if '=' in pair)
 header = [f'{e}/{region_map.get(e, \"\")}' for e in entities]
 
-# Each container's entry_point echoes 'Pinging <name>...' using the same
-# 'coord'/'nodeN' names it read from the shared address book, so no name
-# mapping is needed.
+# Each task's entry_point echoes 'Pinging <name>...' using the same
+# 'coord'/'nodeN' names read from the address book run-nodes published to
+# S3, so no name mapping is needed.
 def normalize_target(target):
     return target if target == 'coord' or re.fullmatch(r'node\d+', target) else None
 
-rtts = {}  # (source, target) -> avg rtt ms
+rtts = {}  # (source, target) -> rtt ms
 pending_target = None
 for source, message in entries:
     m = re.match(r'Pinging (.+)\.\.\.$', message)
@@ -181,8 +155,6 @@ for source, message in entries:
         pending_target = None
 
 def cell(i, j):
-    # (i, j) is the RTT that entities[i] measured pinging entities[j] — kept
-    # distinct from (j, i) since routes can be asymmetric.
     if i == j:
         return ''
     rtt = rtts.get((entities[i], entities[j]))
@@ -193,6 +165,13 @@ with open(sys.argv[1], 'w', newline='') as f:
     writer.writerow(header)
     for i in range(len(entities)):
         writer.writerow([cell(i, j) for j in range(len(entities))])
+    # Exclude the coordinator (row/column 0) so min/max/avg reflect only
+    # inter-party RTTs, not party<->coordinator RTTs.
+    values = [rtt for (src, tgt), rtt in rtts.items() if src != 'coord' and tgt != 'coord']
+    writer.writerow([])
+    writer.writerow(['min', f'{min(values):.3f}' if values else ''])
+    writer.writerow(['max', f'{max(values):.3f}' if values else ''])
+    writer.writerow(['average', f'{sum(values) / len(values):.3f}' if values else ''])
 
 print(f'Wrote {len(entities)}x{len(entities)} RTT matrix to {sys.argv[1]}')
 " "$OUT_CSV" "$RAW" "$REGIONS"
