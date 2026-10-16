@@ -1,0 +1,50 @@
+#!/bin/sh
+# Tail CloudWatch logs for one or more players, using log-env.sh from the
+# last run-nodes run. Every player in this single-region deployment shares
+# one log group (see LOG_GROUP in log-env.sh), so all targets are tailed in
+# a single `aws logs tail` call, distinguished by log stream.
+#
+# Usage:
+#   ./tail-logs player0              # player 0 logs
+#   ./tail-logs player0 player2      # multiple targets in one call
+#
+# Any extra args are passed through to `aws logs tail`, e.g.:
+#   ./tail-logs player0 --since 10m --follow
+set -e
+
+if [ ! -f log-env.sh ]; then
+    echo "log-env.sh not found — run ./run-nodes first." >&2
+    exit 1
+fi
+. ./log-env.sh
+
+usage() {
+    echo "Usage: $0 <player0|player1|...> [...] [-- extra aws logs tail args]" >&2
+    exit 1
+}
+
+[ $# -eq 0 ] && usage
+
+STREAMS=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        player[0-9]|player[0-9][0-9])
+            IDX=$(echo "$1" | sed 's/^player//')
+            eval "STREAM=\$PLAYER${IDX}_LOG_STREAM"
+            if [ -z "$STREAM" ]; then
+                echo "No log info for $1" >&2
+            else
+                STREAMS="$STREAMS $STREAM"
+            fi
+            shift
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+[ -z "$STREAMS" ] && usage
+
+# shellcheck disable=SC2086
+aws logs tail "$LOG_GROUP" --log-stream-names $STREAMS "$@"
