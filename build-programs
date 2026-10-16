@@ -13,6 +13,8 @@ STOFFEL="$ROOT/StoffelVM/target/release/stoffel"
 SRC_DIR="$ROOT/src"
 OUT_DIR="$ROOT/programs"
 
+rm -f "$OUT_DIR"/*
+
 if [ ! -x "$STOFFEL" ]; then
     echo "ERROR: $STOFFEL not found or not executable" >&2
     echo "  Build it first: cd StoffelVM && cargo build" >&2
