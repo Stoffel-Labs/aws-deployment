@@ -47,4 +47,16 @@ echo "Starting Stoffel cluster..."
 [ -n "$NET_BANDWIDTH" ] && echo "  bandwidth cap: ${NET_BANDWIDTH} mbit/s"
 [ -n "$NET_DELAY" ]     && echo "  network delay: ${NET_DELAY} ms"
 
+# Snapshot the previous run's logs before --force-recreate replaces the
+# containers. Filename is UTC time formatted so plain alphabetical sort ==
+# chronological order.
+if [ -f "$(dirname "$0")/docker-compose.yml" ] && \
+   [ -n "$(docker compose -f "$(dirname "$0")/docker-compose.yml" ps -aq 2>/dev/null)" ]; then
+    LOGS_DIR="$(dirname "$0")/logs"
+    mkdir -p "$LOGS_DIR"
+    TIMESTAMP="$(date -u +%Y-%m-%dT%H-%M-%SZ)"
+    docker compose -f "$(dirname "$0")/docker-compose.yml" logs --timestamps > "$LOGS_DIR/$TIMESTAMP.txt" 2>&1 || true
+    echo "Saved previous run's logs to logs/$TIMESTAMP.txt"
+fi
+
 docker compose -f "$(dirname "$0")/docker-compose.yml" up -d --force-recreate --build

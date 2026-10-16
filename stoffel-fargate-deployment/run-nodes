@@ -88,6 +88,27 @@ ALL_OUTPUTS=$(aws cloudformation describe-stacks --stack-name "$STACK" \
     --query 'Stacks[0].Outputs[*].[OutputKey,OutputValue]' \
     --output text)
 
+# Snapshot the outgoing run's CloudWatch logs (via ./tail-logs, coordinator +
+# every party from the previous run's log-env.sh) before it's overwritten
+# below — same idea as the docker-compose deployments' local
+# `docker compose logs` snapshot in run-nodes/deploy.
+if [ -f "$(dirname "$0")/log-env.sh" ]; then
+    (
+        . "$(dirname "$0")/log-env.sh"
+        LOGS_DIR="$(dirname "$0")/logs"
+        mkdir -p "$LOGS_DIR"
+        LOG_TIMESTAMP="$(date -u +%Y-%m-%dT%H-%M-%SZ)"
+        TARGETS="coord"
+        for IDX in 0 1 2 3 4 5 6 7 8 9; do
+            eval "STREAM=\$PARTY${IDX}_LOG_STREAM"
+            [ -n "$STREAM" ] && TARGETS="$TARGETS party$IDX"
+        done
+        # shellcheck disable=SC2086
+        "$(dirname "$0")/tail-logs" $TARGETS > "$LOGS_DIR/$LOG_TIMESTAMP.txt" 2>&1
+        echo "Saved previous run's logs to logs/$LOG_TIMESTAMP.txt"
+    ) || true
+fi
+
 # Reset client env file
 printf '#!/bin/sh\n' > client-env.sh
 # Reset log env file

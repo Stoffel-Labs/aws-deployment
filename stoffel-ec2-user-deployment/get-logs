@@ -56,9 +56,15 @@ for node, entries in data.get(\"logs\", {}).items():
     print()
 ")
 
+LOGS_DIR="$(dirname "$0")/logs"
+mkdir -p "$LOGS_DIR"
+ARCHIVE_FILE="$LOGS_DIR/$(date -u +%Y-%m-%dT%H-%M-%SZ)-$JOB_ID.txt"
+printf '%s\n' "$FORMATTED" > "$ARCHIVE_FILE"
+
 if [ -n "$OUTPUT_FILE" ]; then
     printf '%s\n' "$FORMATTED" > "$OUTPUT_FILE"
     echo "Wrote $OUTPUT_FILE"
 else
     printf '%s\n' "$FORMATTED"
 fi
+echo "Archived to logs/$(basename "$ARCHIVE_FILE")" >&2

@@ -62,6 +62,30 @@ ALL_OUTPUTS=$(aws cloudformation describe-stacks --stack-name "$STACK" \
     --query 'Stacks[0].Outputs[*].[OutputKey,OutputValue]' \
     --output text)
 
+# Snapshot the outgoing run's CloudWatch logs (via ./tail-logs, every player
+# from the previous run's log-env.sh) before it's overwritten below — same
+# idea as the docker-compose deployments' local `docker compose logs`
+# snapshot in run-nodes/deploy.
+if [ -f "$(dirname "$0")/log-env.sh" ]; then
+    (
+        . "$(dirname "$0")/log-env.sh"
+        LOGS_DIR="$(dirname "$0")/logs"
+        mkdir -p "$LOGS_DIR"
+        LOG_TIMESTAMP="$(date -u +%Y-%m-%dT%H-%M-%SZ)"
+        TARGETS=""
+        if [ -n "$N_PARTIES" ] && [ "$N_PARTIES" -gt 0 ]; then
+            for IDX in $(seq 0 $((N_PARTIES - 1))); do
+                TARGETS="$TARGETS player$IDX"
+            done
+        fi
+        if [ -n "$TARGETS" ]; then
+            # shellcheck disable=SC2086
+            "$(dirname "$0")/tail-logs" $TARGETS > "$LOGS_DIR/$LOG_TIMESTAMP.txt" 2>&1
+            echo "Saved previous run's logs to logs/$LOG_TIMESTAMP.txt"
+        fi
+    ) || true
+fi
+
 printf '#!/bin/sh\n' > log-env.sh
 
 echo "Cleaning up stale Cloud Map registrations..."
