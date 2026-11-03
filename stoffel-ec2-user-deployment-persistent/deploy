@@ -347,7 +347,11 @@ lines = [
     'mkdir -p /home/ec2-user/ids',
     f'aws s3 cp --only-show-errors --recursive s3://{bucket}/ids/ /home/ec2-user/ids/',
     certs_snippet,
-    f'aws s3 sync --only-show-errors s3://{bucket}/standing-programs/ /home/ec2-user/standing/programs/',
+    # --delete: the party's catalog must mirror S3 exactly. Each standing node
+    # warms a reservoir for every program in --program-dir at startup, and one
+    # failing warm-up takes the whole node down - so a program removed from S3
+    # must not linger on disk.
+    f'aws s3 sync --only-show-errors --delete s3://{bucket}/standing-programs/ /home/ec2-user/standing/programs/',
 ] + ([
     'mkdir -p /home/ec2-user/browser-tls',
     f'aws s3 cp --only-show-errors --recursive s3://{bucket}/browser-tls/ /home/ec2-user/browser-tls/',
