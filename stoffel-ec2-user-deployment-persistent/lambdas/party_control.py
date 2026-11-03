@@ -19,7 +19,16 @@ trip needed to deliver that one command - order of seconds - never for an
 execution's lifetime. This is what lets many executions still run
 concurrently on the mesh: only the act of *publishing a control command* to
 a given party is serialized, not anything about the execution itself.
+
+Payloads are normally inlined into the SSM command's shell script, but SSM
+Run Command rejects any command whose document + parameters exceed 97KB
+(MaxDocumentSizeExceeded) - which a `prepare` for a few thousand clients
+easily does, since its admission carries the whole client roster. Anything
+over INLINE_PAYLOAD_LIMIT_BYTES is instead staged in the assets bucket
+(which every party's instance role can already read - see app.py's
+_add_party) and fetched with `aws s3 cp` on the instance.
 """
+import hashlib
 import json
 import os
 import time
@@ -28,10 +37,19 @@ import uuid
 import boto3
 
 ssm = boto3.client("ssm")
+s3 = boto3.client("s3")
 dynamodb = boto3.resource("dynamodb")
 
 PARTY_CONTROL_TABLE_NAME = os.environ["PARTY_CONTROL_TABLE_NAME"]
 party_control_table = dynamodb.Table(PARTY_CONTROL_TABLE_NAME)
+
+# Optional: only needed by functions that may publish a payload too large to
+# inline (admission, with its client roster) - cancel payloads are always tiny.
+ASSETS_BUCKET_NAME = os.environ.get("ASSETS_BUCKET_NAME")
+CONTROL_PAYLOAD_PREFIX = "control-payloads/"
+# Well under SSM's 97KB document + parameters cap, leaving room for the
+# surrounding script.
+INLINE_PAYLOAD_LIMIT_BYTES = 64 * 1024
 
 STANDING_CONTROL_DIR = "/home/ec2-user/standing/control"
 LOCK_LEASE_SECONDS = 20
@@ -127,6 +145,58 @@ def _wait_ssm(instance_id: str, command_id: str, timeout_s: int, interval_s: flo
         time.sleep(interval_s)
 
 
+def _placeholder_payload() -> str:
+    """A Cancel for a random, essentially-never-real execution id, which the
+    pump rejects harmlessly and moves past - used to fill a sequence slot
+    whose real command could not be delivered."""
+    return json.dumps(
+        {"operation": "cancel", "execution_id": uuid.uuid4().hex + uuid.uuid4().hex},
+        separators=(",", ":"),
+    )
+
+
+def _stage_payload(payload_json: str) -> str:
+    """Uploads an over-size payload to the assets bucket, content-addressed
+    (every party gets the same admission payload, so concurrent uploads of it
+    just overwrite one identical object), and returns its s3:// URI."""
+    if not ASSETS_BUCKET_NAME:
+        raise PartyControlError(
+            f"control payload is {len(payload_json)} bytes, too large to inline in an SSM "
+            "command, and ASSETS_BUCKET_NAME is not set to stage it in S3"
+        )
+    key = f"{CONTROL_PAYLOAD_PREFIX}{hashlib.sha256(payload_json.encode()).hexdigest()}.json"
+    s3.put_object(Bucket=ASSETS_BUCKET_NAME, Key=key, Body=payload_json.encode(), ContentType="application/json")
+    return f"s3://{ASSETS_BUCKET_NAME}/{key}"
+
+
+def _write_command_script(commands_dir: str, seq_str: str, payload_json: str, payload_s3_uri) -> str:
+    """Shell fragment that atomically writes `seq_str`'s command file - from
+    the inline payload, or fetched from `payload_s3_uri` if it was staged.
+    If the fetch fails, the slot is filled with a placeholder before
+    exiting non-zero, so the reserved sequence never becomes a gap (same
+    reasoning as _send_gap_filler)."""
+    if payload_s3_uri is None:
+        return f"""TMP="{commands_dir}/.tmp.$$"
+cat > "$TMP" <<'STOFFEL_PAYLOAD_EOF'
+{payload_json}
+STOFFEL_PAYLOAD_EOF
+mv "$TMP" "{commands_dir}/{seq_str}.json"
+"""
+    region = os.environ.get("AWS_REGION", "")
+    region_arg = f" --region {region}" if region else ""
+    return f"""TMP="{commands_dir}/.tmp.$$"
+if ! aws s3 cp --only-show-errors{region_arg} "{payload_s3_uri}" "$TMP"; then
+  cat > "$TMP" <<'STOFFEL_PAYLOAD_EOF'
+{_placeholder_payload()}
+STOFFEL_PAYLOAD_EOF
+  mv "$TMP" "{commands_dir}/{seq_str}.json"
+  echo "ERROR: could not fetch control payload {payload_s3_uri}" >&2
+  exit 4
+fi
+mv "$TMP" "{commands_dir}/{seq_str}.json"
+"""
+
+
 def _send_gap_filler(party_id: int, instance_id: str, seq: int) -> None:
     """Writes a harmless placeholder command directly into party_id's command
     journal at sequence `seq`, without waiting for its ack. Last-resort
@@ -136,27 +206,22 @@ def _send_gap_filler(party_id: int, instance_id: str, seq: int) -> None:
     for the *next* number, never revisits a skipped one - so
     StandingControlPump's poll_one (../../StoffelVM's standing_control.rs)
     would wait on that exact sequence's file forever, permanently wedging
-    every later command already queued behind it on this party. The
-    placeholder is a Cancel for a random, essentially-never-real execution
-    id, which the pump rejects harmlessly and moves past."""
+    every later command already queued behind it on this party. See
+    _placeholder_payload for what goes in the slot."""
     commands_dir = f"{STANDING_CONTROL_DIR}/commands"
     seq_str = f"{seq:020d}"
-    placeholder = json.dumps(
-        {"operation": "cancel", "execution_id": uuid.uuid4().hex + uuid.uuid4().hex},
-        separators=(",", ":"),
-    )
     script = f"""set -e
 mkdir -p "{commands_dir}"
-TMP="{commands_dir}/.tmp.$$"
-cat > "$TMP" <<'STOFFEL_PAYLOAD_EOF'
-{placeholder}
-STOFFEL_PAYLOAD_EOF
-mv "$TMP" "{commands_dir}/{seq_str}.json"
-"""
+{_write_command_script(commands_dir, seq_str, _placeholder_payload(), None)}"""
     _send_ssm(instance_id, script)
 
 
 def _publish_and_wait_ack(party_id: int, instance_id: str, payload_json: str, ack_timeout_s: int) -> str:
+    # Staged before taking the lease, so the upload never holds up other
+    # deliveries to this party.
+    payload_s3_uri = None
+    if len(payload_json.encode()) > INLINE_PAYLOAD_LIMIT_BYTES:
+        payload_s3_uri = _stage_payload(payload_json)
     seq, holder = _acquire_sequence(party_id)
     try:
         events_dir = f"{STANDING_CONTROL_DIR}/events/party{party_id}"
@@ -164,12 +229,7 @@ def _publish_and_wait_ack(party_id: int, instance_id: str, payload_json: str, ac
         seq_str = f"{seq:020d}"
         script = f"""set -e
 mkdir -p "{events_dir}" "{commands_dir}"
-TMP="{commands_dir}/.tmp.$$"
-cat > "$TMP" <<'STOFFEL_PAYLOAD_EOF'
-{payload_json}
-STOFFEL_PAYLOAD_EOF
-mv "$TMP" "{commands_dir}/{seq_str}.json"
-ACK="{events_dir}/{seq_str}.json"
+{_write_command_script(commands_dir, seq_str, payload_json, payload_s3_uri)}ACK="{events_dir}/{seq_str}.json"
 DEADLINE=$(($(date +%s) + {ack_timeout_s}))
 while [ ! -f "$ACK" ]; do
   if [ "$(date +%s)" -ge "$DEADLINE" ]; then

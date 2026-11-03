@@ -256,7 +256,9 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
         # ------------------------------------------------------------------ #
         programs_table, executions_table, party_control_table, client_registrations_table = self._add_tables()
 
-        admit_execution_fn = self._add_orchestration_lambdas(executions_table, party_control_table, parties)
+        admit_execution_fn = self._add_orchestration_lambdas(
+            executions_table, party_control_table, parties, assets_bucket,
+        )
 
         # Created before _add_api (rather than as part of one _add_web_site call, like
         # before) purely so its domain name - this system's WebAuthn RP ID, same value
@@ -444,9 +446,11 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
             # uploads bucket, nothing ever PUTs to this bucket directly from
             # a browser/API caller - ids/ and standing-programs/ are staged
             # exclusively by the operator via the AWS CLI (./upload-ids,
-            # ./upload-program). No lifecycle expiration either - staged
-            # programs and ids are long-lived, not transient per-job
-            # artifacts like the one-off deployment's uploads/ prefix.
+            # ./upload-program). Staged programs and ids are long-lived;
+            # only control-payloads/ (admission payloads too large to inline
+            # in an SSM command - see lambdas/party_control.py) is
+            # transient, read once by each party right after upload.
+            lifecycle_rules=[s3.LifecycleRule(prefix="control-payloads/", expiration=Duration.days(1))],
         )
 
     def _add_web_distribution(self) -> tuple[s3.Bucket, cloudfront.Distribution]:
@@ -630,6 +634,7 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
         executions_table: dynamodb.Table,
         party_control_table: dynamodb.Table,
         parties: list,
+        assets_bucket: s3.Bucket,
     ):
         # Admission is the only orchestration step: it publishes `prepare` to
         # every party and records RUNNING/FAILED on the execution itself
@@ -652,6 +657,7 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
                 "EXECUTIONS_TABLE_NAME": executions_table.table_name,
                 "PARTY_CONTROL_TABLE_NAME": party_control_table.table_name,
                 "PARTY_INSTANCE_IDS": ",".join(p[0].instance_id for p in parties),
+                "ASSETS_BUCKET_NAME": assets_bucket.bucket_name,
             },
             timeout=Duration.seconds(120),
             memory_size=256,
@@ -659,6 +665,9 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
         executions_table.grant_read_write_data(admit_execution_fn)
         party_control_table.grant_read_write_data(admit_execution_fn)
         self._grant_ssm(admit_execution_fn, parties)
+        # Large admission payloads (big client rosters) are staged here and
+        # fetched by each party with its existing read grant on the bucket.
+        assets_bucket.grant_put(admit_execution_fn, "control-payloads/*")
         # submit_execution_fn invokes this asynchronously (InvocationType=
         # "Event") - by default AWS Lambda itself silently retries a failed
         # async invocation up to twice more, replaying the exact same
