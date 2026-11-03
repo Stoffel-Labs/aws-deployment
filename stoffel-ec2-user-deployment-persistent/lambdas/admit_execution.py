@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 
 import boto3
 
-from party_control import PartyControlError, send_prepare_command
+from party_control import send_prepare_command
 
 dynamodb = boto3.resource("dynamodb")
 
@@ -59,9 +59,13 @@ def update_execution(execution_id, status=None, **fields):
     )
 
 
+class AdmissionFailed(RuntimeError):
+    """Raised by fail() once FAILED is already recorded on the execution."""
+
+
 def fail(execution_id, message):
     update_execution(execution_id, status="FAILED", error=message, finished_at=now_iso())
-    raise RuntimeError(message)
+    raise AdmissionFailed(message)
 
 
 def _admit_on_party(args):
@@ -69,12 +73,30 @@ def _admit_on_party(args):
     try:
         send_prepare_command(party_id=party_id, instance_id=instance_id, payload_json=payload_json)
         return party_id, None
-    except PartyControlError as e:
-        return party_id, str(e)
+    # Not just PartyControlError: any boto3 error (e.g. SSM's
+    # MaxDocumentSizeExceeded) must also end up as a FAILED status below,
+    # rather than escaping pool.map and killing the Lambda while the
+    # execution is still PREPARING - async retries are off (see app.py), so
+    # nothing else would ever move it out of that state.
+    except Exception as e:
+        return party_id, f"{type(e).__name__}: {e}"
 
 
 def handler(event, context):
-    execution = event["execution"]
+    execution_id = event["execution"]["execution_id"]
+    try:
+        return _admit(event["execution"])
+    except AdmissionFailed:
+        raise
+    except Exception as e:
+        # Anything fail() didn't already record - without this the
+        # execution would stay PREPARING forever.
+        update_execution(execution_id, status="FAILED", error=f"admission error: {type(e).__name__}: {e}",
+                         finished_at=now_iso())
+        raise
+
+
+def _admit(execution):
     execution_id = execution["execution_id"]
     program_id = execution["program_id"]
     entry = execution.get("entry", "main")
