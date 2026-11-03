@@ -32,7 +32,7 @@ while :; do
         echo "ERROR: curl failed (exit $?) fetching status for $EXECUTION_ID" >&2
         exit 1
     }
-    STATUS=$(echo "$RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status', ''))")
+    STATUS=$(printf '%s\n' "$RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status', ''))")
     echo "Execution $EXECUTION_ID status: $STATUS"
     case "$STATUS" in
         SUCCEEDED|FAILED|CANCELLED) break ;;
@@ -41,7 +41,7 @@ while :; do
 done
 
 echo ""
-echo "$RESPONSE" | python3 -m json.tool
+printf '%s\n' "$RESPONSE" | python3 -m json.tool
 echo ""
 
 # Best-effort: a logs archive failing to write shouldn't make an otherwise-

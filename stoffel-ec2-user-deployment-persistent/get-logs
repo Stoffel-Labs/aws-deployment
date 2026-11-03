@@ -45,7 +45,7 @@ RESPONSE=$(curl -sf "$API_URL/executions/$EXECUTION_ID/logs" -H "x-api-key: $API
     exit 1
 }
 
-FORMATTED=$(echo "$RESPONSE" | python3 -c "
+FORMATTED=$(printf '%s\n' "$RESPONSE" | python3 -c "
 import json
 import sys
 
@@ -74,7 +74,7 @@ for node, entries in data.get(\"logs\", {}).items():
 # Name the archive by the execution's own start time (created_at), not
 # fetch time, falling back to now if it's missing (e.g. the execution row
 # itself wasn't found - see the "error" case above).
-ARCHIVE_TS=$(echo "$RESPONSE" | python3 -c "
+ARCHIVE_TS=$(printf '%s\n' "$RESPONSE" | python3 -c "
 import datetime, json, sys
 data = json.load(sys.stdin)
 created_at = data.get('created_at')

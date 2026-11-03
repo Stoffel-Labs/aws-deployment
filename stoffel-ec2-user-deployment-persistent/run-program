@@ -73,17 +73,17 @@ api_call() {
         echo "  Try running with -v manually against \$API_URL to see the raw connection/TLS error." >&2
         exit 1
     fi
-    HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
-    BODY=$(echo "$RESPONSE" | sed '$d')
+    HTTP_CODE=$(printf '%s\n' "$RESPONSE" | tail -n1)
+    BODY=$(printf '%s\n' "$RESPONSE" | sed '$d')
     case "$HTTP_CODE" in
         2??) ;;
         *)
             echo "ERROR: $METHOD $URL_PATH returned HTTP $HTTP_CODE:" >&2
-            echo "$BODY" >&2
+            printf '%s\n' "$BODY" >&2
             exit 1
             ;;
     esac
-    echo "$BODY"
+    printf '%s\n' "$BODY"
 }
 
 JOB_PAYLOAD=$(python3 -c "
@@ -106,15 +106,25 @@ echo "  program: $PROGRAM_NAME"
 echo "  entry:   $ENTRY"
 
 SUBMIT_RESPONSE=$(api_call POST /executions "$JOB_PAYLOAD")
-EXECUTION_ID=$(echo "$SUBMIT_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin)['execution_id'])")
+EXECUTION_ID=$(printf '%s\n' "$SUBMIT_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin)['execution_id'])")
 echo "Execution submitted: $EXECUTION_ID"
 
+# Admission Lambda's own timeout is 120s (app.py's AdmitExecutionFn); if
+# it's killed outright (e.g. by that timeout) nothing records FAILED, so
+# don't poll forever.
+ADMISSION_TIMEOUT_S="${ADMISSION_TIMEOUT_S:-180}"
+DEADLINE=$(($(date +%s) + ADMISSION_TIMEOUT_S))
 echo "Waiting for admission..."
 while :; do
     STATUS_RESPONSE=$(api_call GET "/executions/$EXECUTION_ID")
-    STATUS=$(echo "$STATUS_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status', ''))")
+    STATUS=$(printf '%s\n' "$STATUS_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status', ''))")
     case "$STATUS" in
         PREPARING)
+            if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+                echo "ERROR: execution $EXECUTION_ID still PREPARING after ${ADMISSION_TIMEOUT_S}s - admission likely crashed." >&2
+                echo "  Operator: check the AdmitExecutionFn Lambda's CloudWatch logs. Clean up with ./cancel-execution $EXECUTION_ID" >&2
+                exit 1
+            fi
             echo "Execution $EXECUTION_ID is still PREPARING..."
             sleep 3
             ;;
@@ -123,7 +133,7 @@ while :; do
 done
 
 echo ""
-echo "$STATUS_RESPONSE" | python3 -m json.tool
+printf '%s\n' "$STATUS_RESPONSE" | python3 -m json.tool
 echo ""
 
 if [ "$STATUS" = "FAILED" ]; then

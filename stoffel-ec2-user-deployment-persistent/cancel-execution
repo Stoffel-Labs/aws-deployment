@@ -25,4 +25,4 @@ RESPONSE=$(curl -sf -X POST "$API_URL/executions/$EXECUTION_ID/cancel" -H "x-api
     echo "ERROR: curl failed (exit $?) cancelling $EXECUTION_ID" >&2
     exit 1
 }
-echo "$RESPONSE" | python3 -m json.tool
+printf '%s\n' "$RESPONSE" | python3 -m json.tool

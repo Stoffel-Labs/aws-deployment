@@ -25,4 +25,4 @@ RESPONSE=$(curl -sf "$API_URL/executions/$EXECUTION_ID" -H "x-api-key: $API_KEY"
     echo "ERROR: curl failed (exit $?) fetching status for $EXECUTION_ID" >&2
     exit 1
 }
-echo "$RESPONSE" | python3 -m json.tool
+printf '%s\n' "$RESPONSE" | python3 -m json.tool
