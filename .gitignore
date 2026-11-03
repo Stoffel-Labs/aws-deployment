@@ -16,3 +16,13 @@ aws-key
 bastion-key*
 *.csv
 *.sh
+ids
+src
+.DS_Store
+*/logs/*
+*/client-logs/*
+*/profiles/*
+ids/*
+src/*
+mp-spdz-fargate-deployment/programs/*
+browser-tls-cert/
