@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
 import os
+from dataclasses import dataclass
+
 import aws_cdk as cdk
 from aws_cdk import (
     BundlingOptions,
@@ -14,6 +16,7 @@ from aws_cdk import (
     aws_cloudfront_origins as cloudfront_origins,
     aws_dynamodb as dynamodb,
     aws_ec2 as ec2,
+    aws_ecr as ecr,
     aws_ecr_assets as ecr_assets,
     aws_iam as iam,
     aws_lambda as _lambda,
@@ -22,6 +25,14 @@ from aws_cdk import (
     aws_s3_deployment as s3_deployment,
 )
 from constructs import Construct
+
+
+@dataclass
+class ExistingImage:
+    """Stand-in for a DockerImageAsset that's already in ECR - the two
+    attributes this stack reads off one. See the stack's image setup."""
+    image_uri: str
+    repository: ecr.IRepository
 
 # Absolute, not "../stoffel-mpc-coordinator": DockerImageAsset stages
 # PartyImage's build context (../StoffelVM) into a temp/cdk.out directory
@@ -192,13 +203,20 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
 
         log_group = logs.LogGroup(self, "Logs", retention=logs.RetentionDays.ONE_WEEK)
 
-        coord_image = ecr_assets.DockerImageAsset(
+        # Optional `-c coord_image_uri=<uri> -c party_image_uri=<uri>` (see
+        # ./cdk-deploy-reuse-images): use an image that's already in ECR
+        # (normally the one currently deployed) instead of a DockerImageAsset
+        # built from source, so `cdk deploy` skips `docker build` and leaves
+        # the image URIs - and therefore the instances' user data - as is.
+        coord_image_uri = self.node.try_get_context("coord_image_uri")
+        party_image_uri = self.node.try_get_context("party_image_uri")
+        coord_image = self._existing_image("CoordImageRepo", coord_image_uri) if coord_image_uri else ecr_assets.DockerImageAsset(
             self, "CoordImage",
             directory="../stoffel-mpc-coordinator",
             platform=ecr_assets.Platform.LINUX_ARM64,
             file="Dockerfile.benchmark",
         )
-        party_image = ecr_assets.DockerImageAsset(
+        party_image = self._existing_image("PartyImageRepo", party_image_uri) if party_image_uri else ecr_assets.DockerImageAsset(
             self, "PartyImage",
             directory="../StoffelVM",
             platform=ecr_assets.Platform.LINUX_ARM64,
@@ -305,7 +323,19 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
     # as stoffel-ec2-cross-region-deployment/standing-deploy.               #
     # ---------------------------------------------------------------------- #
 
-    def _base_user_data(self, instance: ec2.Instance, image: ecr_assets.DockerImageAsset, auth_token: str):
+    def _existing_image(self, construct_id: str, image_uri: str) -> ExistingImage:
+        # <registry>/<repository>:<tag>
+        repository_name = image_uri.split("/", 1)[1].rsplit(":", 1)[0]
+        return ExistingImage(
+            # Same Fn::Sub form DockerImageAsset.image_uri synthesizes to, so
+            # the instances' user data stays byte-identical in the template -
+            # a plain string resolving to the same URI would still count as a
+            # UserData change to CloudFormation and restart every instance.
+            image_uri=cdk.Fn.sub(image_uri.replace(".amazonaws.com/", ".${AWS::URLSuffix}/", 1)),
+            repository=ecr.Repository.from_repository_name(self, construct_id, repository_name),
+        )
+
+    def _base_user_data(self, instance: ec2.Instance, image: ecr_assets.DockerImageAsset | ExistingImage, auth_token: str):
         # Pre-pulling the image at boot means the first ./deploy never pays a
         # cold `docker pull` for it. ./deploy re-pulls before every start
         # anyway (so a redeployed image is always picked up without
@@ -340,7 +370,7 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
         vpc: ec2.Vpc,
         sg: ec2.SecurityGroup,
         log_group: logs.LogGroup,
-        image: ecr_assets.DockerImageAsset,
+        image: ecr_assets.DockerImageAsset | ExistingImage,
         auth_token: str,
         assets_bucket: s3.Bucket,
     ):
@@ -375,7 +405,7 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
         vpc: ec2.Vpc,
         sg: ec2.SecurityGroup,
         log_group: logs.LogGroup,
-        image: ecr_assets.DockerImageAsset,
+        image: ecr_assets.DockerImageAsset | ExistingImage,
         auth_token: str,
         assets_bucket: s3.Bucket,
     ):
@@ -503,23 +533,30 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
         # from below - same idea as that image building from source instead
         # of shipping a prebuilt binary, and no dependency beyond what this
         # stack already required.
-        wasm_pkg_source = s3_deployment.Source.asset(
-            STOFFEL_VM_DIR,
-            bundling=BundlingOptions(
-                image=DockerImage.from_build(STOFFEL_VM_DIR, file="Dockerfile.wasm-client"),
-                command=["bash", "-c", "mkdir -p /asset-output/shared/pkg && cp -r /build/web-pkg/. /asset-output/shared/pkg/"],
-            ),
-        )
+        #
+        # `-c skip_wasm_build=1` (see ./cdk-deploy-reuse-images) leaves that
+        # source out and turns off pruning instead, so the shared/pkg/
+        # already in the bucket from the last full deploy stays in place.
+        skip_wasm_build = bool(self.node.try_get_context("skip_wasm_build"))
+        sources = [
+            s3_deployment.Source.asset("./web"),
+            s3_deployment.Source.json_data("shared/config.json", {"apiUrl": api_url, "endpoints": endpoints}),
+        ]
+        if not skip_wasm_build:
+            sources.append(s3_deployment.Source.asset(
+                STOFFEL_VM_DIR,
+                bundling=BundlingOptions(
+                    image=DockerImage.from_build(STOFFEL_VM_DIR, file="Dockerfile.wasm-client"),
+                    command=["bash", "-c", "mkdir -p /asset-output/shared/pkg && cp -r /build/web-pkg/. /asset-output/shared/pkg/"],
+                ),
+            ))
         s3_deployment.BucketDeployment(
             self, "WebDeployment",
-            sources=[
-                s3_deployment.Source.asset("./web"),
-                s3_deployment.Source.json_data("shared/config.json", {"apiUrl": api_url, "endpoints": endpoints}),
-                wasm_pkg_source,
-            ],
+            sources=sources,
             destination_bucket=bucket,
             distribution=distribution,
             distribution_paths=["/*"],
+            prune=not skip_wasm_build,
         )
 
     def _add_tables(self):

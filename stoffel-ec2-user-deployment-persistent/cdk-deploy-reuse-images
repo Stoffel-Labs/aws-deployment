@@ -1,0 +1,49 @@
+#!/bin/sh
+# `cdk deploy` without rebuilding any Docker image: reuses the coordinator
+# and party images the stack is currently running (their ECR URIs, read from
+# the CoordImageUri/PartyImageUri outputs) and skips the WASM
+# client bundle, leaving the copy already in the web bucket in place. Use it
+# for infra/Lambda-only changes while ../StoffelVM or
+# ../stoffel-mpc-coordinator have local edits you don't want deployed (or
+# just don't want to wait on). Any extra arguments go to `cdk deploy`
+# unchanged, e.g. --require-approval never or -c auth_token=...
+#
+# Since the image URIs don't change, the instances' user data doesn't either,
+# and nothing about the running mesh is touched - no ./deploy needed
+# afterwards unless you changed something it reads.
+#
+# Usage: ./cdk-deploy-reuse-images [cdk deploy args...]
+set -e
+
+STACK="StoffelEc2UserDeploymentPersistentStack"
+
+get_output() {
+    aws cloudformation describe-stacks --stack-name "$STACK" \
+        --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" \
+        --output text
+}
+
+COORD_IMAGE_URI=$(get_output CoordImageUri)
+PARTY_IMAGE_URI=$(get_output PartyImageUri)
+for URI in "$COORD_IMAGE_URI" "$PARTY_IMAGE_URI"; do
+    case "$URI" in
+        *:*) ;;
+        *) echo "ERROR: could not resolve image URIs from $STACK outputs - has it been deployed?" >&2; exit 1 ;;
+    esac
+done
+
+echo "Reusing coordinator image: $COORD_IMAGE_URI"
+echo "Reusing party image:       $PARTY_IMAGE_URI"
+echo "Skipping WASM client build (keeping the deployed shared/pkg/)"
+
+cd "$(dirname "$0")"
+# auth_token must match what the stack was deployed with (same default as
+# ./deploy's STOFFEL_AUTH_TOKEN), or the instances' user data changes and
+# CloudFormation restarts every instance. A later -c auth_token=... in "$@"
+# overrides it.
+exec npx cdk deploy "$STACK" \
+    -c auth_token="${STOFFEL_AUTH_TOKEN:-1}" \
+    -c coord_image_uri="$COORD_IMAGE_URI" \
+    -c party_image_uri="$PARTY_IMAGE_URI" \
+    -c skip_wasm_build=1 \
+    "$@"
