@@ -104,6 +104,17 @@ Once `RUNNING`, run your own MPC client against the endpoints, or use
 `./run-client <client_id> <inputs> --program <name>` (needs the matching
 local `.stflb` and `../StoffelVM/target/release/stoffel-run` built).
 
+To do both steps in one go, `./run-with-clients <program> <N>
+[--client-input-count <n>] [--operator]` admits an execution for N clients
+(via `run-program`, or via `./run` with `--operator`), starts all N clients
+in parallel (client `i` inputs `i` repeated `--client-input-count` times,
+logs in `client-logs/<execution_id>/client<i>.log`), and, if `API_KEY` is
+set, waits for the execution to finish:
+
+```sh
+API_KEY=<api-key-value> ./run-with-clients aes 2
+```
+
 ## Full Example
 
 This example runs the AES program that is in the `src` directory. We assume

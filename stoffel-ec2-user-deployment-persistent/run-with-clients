@@ -1,0 +1,97 @@
+#!/bin/sh
+# Admit an execution on the standing mesh for N input clients, then run all N
+# clients against it in parallel. Mirrors
+# ../stoffel-ec2-cross-region-deployment/run-with-clients, adapted to this
+# stack: the mesh is already running (./deploy), so instead of starting nodes
+# this admits an execution - through the API via ./run-program by default, or
+# directly with your own AWS credentials via ./run with --operator. Either one
+# writes client-env.sh (including EXECUTION_ID), which ./run-client reads, so
+# no --execution-id needs to be passed here. Topology (party count/threshold)
+# is fixed by ./deploy and also comes from client-env.sh, so there is no
+# --num-parties/--threshold option.
+#
+# The i-th client (0-indexed) is invoked as:
+#   run-client i "i,i,...,i" i*COUNT --program <program>
+# where "i,i,...,i" repeats i COUNT times (COUNT = --client-input-count,
+# default 1) and the reserved client-index is the start of that client's
+# block of COUNT input slots. COUNT must match the per-client input count the
+# program's manifest declares, or clients will reserve the wrong slots.
+#
+# Each client's stdout+stderr is timestamped to the millisecond and captured
+# to client-logs/<execution_id>/client<i>.log. Once every client has exited,
+# if API_KEY is set this waits for the execution to reach a terminal state
+# (./wait-for-execution, which also archives its logs).
+#
+# Usage: [API_KEY=...] ./run-with-clients <program> <N> [--client-input-count <n>] [--entry <name>] [--operator]
+#   e.g. API_KEY=... ./run-with-clients aes 2
+#   e.g. ./run-with-clients aes 4 --client-input-count 3 --operator
+set -e
+
+usage() { echo "Usage: [API_KEY=...] $0 <program> <N> [--client-input-count <n>] [--entry <name>] [--operator]" >&2; exit 1; }
+
+PROGRAM="${1:?$(usage)}"; shift
+N="${1:?$(usage)}"; shift
+
+CLIENT_INPUT_COUNT=1
+ENTRY="main"
+OPERATOR=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --client-input-count) CLIENT_INPUT_COUNT="$2"; shift 2 ;;
+        --entry) ENTRY="$2"; shift 2 ;;
+        --operator) OPERATOR=1; shift ;;
+        *) echo "Unknown option: $1" >&2; usage ;;
+    esac
+done
+case "$N" in ''|*[!0-9]*) echo "Invalid N: $N" >&2; usage ;; esac
+case "$CLIENT_INPUT_COUNT" in ''|*[!0-9]*) echo "Invalid --client-input-count: $CLIENT_INPUT_COUNT" >&2; usage ;; esac
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+# run-program/run/run-client all read and write client-env.sh relative to the
+# current directory.
+cd "$DIR"
+
+if [ "$OPERATOR" -eq 1 ]; then
+    "$DIR/run" "$PROGRAM" --entry "$ENTRY" --n-clients "$N"
+else
+    "$DIR/run-program" "$PROGRAM" --entry "$ENTRY" --n-clients "$N"
+fi
+
+. "$DIR/client-env.sh"
+if [ -z "$EXECUTION_ID" ]; then
+    echo "ERROR: no EXECUTION_ID in client-env.sh - cannot start clients" >&2
+    exit 1
+fi
+
+CLIENT_LOG_DIR="$DIR/client-logs/$EXECUTION_ID"
+mkdir -p "$CLIENT_LOG_DIR"
+echo "Client logs: $CLIENT_LOG_DIR/client<i>.log"
+
+i=0
+while [ "$i" -lt "$N" ]; do
+    INPUTS=""
+    j=0
+    while [ "$j" -lt "$CLIENT_INPUT_COUNT" ]; do
+        INPUTS="${INPUTS:+$INPUTS,}$i"
+        j=$((j + 1))
+    done
+    "$DIR/run-client" "$i" "$INPUTS" "$((i * CLIENT_INPUT_COUNT))" --outputs 0 --program "$PROGRAM" \
+        2>&1 | CLIENT_LOG_FILE="$CLIENT_LOG_DIR/client$i.log" perl -MTime::HiRes=gettimeofday -ne '
+            BEGIN { open($fh, ">", $ENV{CLIENT_LOG_FILE}) or die $!; $fh->autoflush(1); }
+            ($s, $us) = gettimeofday();
+            @t = localtime($s);
+            printf $fh ("%02d:%02d:%02d.%03d %s", $t[2], $t[1], $t[0], $us / 1000, $_);
+            print;
+        ' &
+    echo "Started client $i"
+    i=$((i + 1))
+done
+wait
+echo "All $N clients exited."
+
+if [ -n "$API_KEY" ]; then
+    "$DIR/wait-for-execution" "$EXECUTION_ID"
+else
+    echo "API_KEY not set - not waiting for execution $EXECUTION_ID to finish."
+    echo "Check it with: API_KEY=... ./wait-for-execution $EXECUTION_ID"
+fi
