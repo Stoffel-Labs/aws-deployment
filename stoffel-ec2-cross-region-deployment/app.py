@@ -124,6 +124,12 @@ class StoffelCoordinatorStack(Stack):
                 "stoffelvm": os.path.join(
                     os.path.dirname(os.path.abspath(__file__)), "..", "StoffelVM"
                 ),
+                # bpftrace scripts from aws-deployment/profiles/. Dockerfile.benchmark
+                # installs bpftrace and copies every *.bt file to /app/ only when this
+                # context is passed; run-nodes then runs /app/profile.bt against run-coord.
+                "profiles": os.path.join(
+                    os.path.dirname(os.path.abspath(__file__)), "..", "profiles"
+                ),
             },
             # Keeps run-coord's symbol table (skips strip) and forces frame
             # pointers so bpftrace's ustack sampling — always on, see

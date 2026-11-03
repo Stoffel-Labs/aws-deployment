@@ -1,0 +1,78 @@
+#!/usr/bin/env bpftrace
+
+/*
+ * General-purpose always-on profile for a stoffel-run/run-coord container,
+ * launched in the background by run-nodes' bpftrace_snippet on every
+ * cross-region run (see stoffel-ec2-cross-region-deployment/run-nodes).
+ * Targets the process by comm (argv[0] basename, kernel-truncated to 15
+ * chars — "stoffel-run" or "run-coord") rather than PID, since this starts
+ * before the target process exists.
+ *
+ * Two views of where the process spends its time, both printed
+ * periodically (not just at exit) since the coordinator container is
+ * force-killed with `docker rm -f` on every subsequent run-nodes
+ * invocation rather than stopped gracefully, so an exit-only dump would
+ * lose everything for it:
+ *
+ *   - @cpu_samples: on-CPU stack samples at 49 Hz (chosen to avoid lockstep
+ *     with round-number timers elsewhere in the workload). User-frame
+ *     symbols need both the binary built with frame pointers
+ *     (PROFILE_BUILD=true in the Dockerfile build) AND the container run
+ *     with --pid=host (bpftrace resolves /proc/<pid>/exe against whatever
+ *     PID namespace it's running in — without --pid=host that's the
+ *     container's own remapped one, which doesn't have the root-namespace
+ *     PID the kernel recorded, so frames print as raw addresses even
+ *     though sampling itself works fine). Both are set by run-nodes/app.py
+ *     by default. Kernel stacks are unaffected either way.
+ *   - @syscall_latency_us: latency histogram per syscall number, from
+ *     raw_syscalls (stable across kernel versions, unlike the
+ *     syscalls:sys_enter_<name> tracepoints, which vary by syscall and
+ *     kernel config). Useful for seeing how much time a party spends
+ *     blocked in network syscalls across regions vs. actually computing.
+ *
+ * Maps are cumulative (never cleared) — fine for the run durations this
+ * deployment targets (README: minutes, not days); restart the container if
+ * a long-lived coordinator's profile.bt output grows large enough to
+ * matter.
+ */
+
+BEGIN
+{
+    printf("bpftrace profile started for comm=%s\n", str($1));
+}
+
+profile:hz:49
+/comm == str($1)/
+{
+    @cpu_samples[kstack, ustack] = count();
+}
+
+tracepoint:raw_syscalls:sys_enter
+/comm == str($1)/
+{
+    @syscall_start[tid] = nsecs;
+    @syscall_nr[tid] = args->id;
+}
+
+tracepoint:raw_syscalls:sys_exit
+/comm == str($1) && @syscall_start[tid]/
+{
+    @syscall_latency_us[@syscall_nr[tid]] = hist((nsecs - @syscall_start[tid]) / 1000);
+    delete(@syscall_start[tid]);
+    delete(@syscall_nr[tid]);
+}
+
+interval:s:20
+{
+    time("\n[bpftrace flush %H:%M:%S]\n");
+    print(@cpu_samples);
+    print(@syscall_latency_us);
+}
+
+END
+{
+    print(@cpu_samples);
+    print(@syscall_latency_us);
+    clear(@syscall_start);
+    clear(@syscall_nr);
+}
