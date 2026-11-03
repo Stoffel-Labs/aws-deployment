@@ -38,6 +38,8 @@ echo "Web site:    ${WEB_URL:-<not deployed>}"
 if [ -n "$WEB_URL" ] && [ "$WEB_URL" != "None" ]; then
     WEB_BASE="${WEB_URL%/}"
     echo "  voting:      ${WEB_BASE}/voting/start.html"
+    echo "  mixed vote:  ${WEB_BASE}/voting-mixed/start.html"
+    echo "  flex vote:   ${WEB_BASE}/voting-flex/start.html"
     echo "  calculator:  ${WEB_BASE}/calculator/start.html"
     echo "  register:    ${WEB_BASE}/shared/register.html"
 fi

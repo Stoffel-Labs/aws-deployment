@@ -133,6 +133,8 @@ The stack also hosts two browser/WASM examples on its CloudFront site
 | Example    | Operator page             | Clients | Program            |
 |------------|---------------------------|---------|--------------------|
 | voting     | `/voting/start.html`      | 3       | `src/voting`       |
+| voting (mixed) | `/voting-mixed/start.html` | 2 browsers + 1 native | `src/voting` |
+| voting (flexible) | `/voting-flex/start.html` | 3, each browser or native | `src/voting` |
 | calculator | `/calculator/start.html`  | 2       | `src/calculator`   |
 
 `web/` has one directory per example plus `web/shared/` for what they have in
@@ -154,3 +156,45 @@ Calculator Client A (slot 0) submits the left operand and operation, Client B
 
 Then open the example's operator page, enter the API key, pick the registered
 clients, and send the resulting link (or QR code) to them.
+
+### Mixed voting: browser and native clients in one execution
+
+`/voting-mixed/start.html` runs the same `voting` program, but only voters 1 and 2
+vote in a browser; voter 3 votes with the native `stoffel-run` client. The
+operator page admits one execution whose roster mixes both kinds of identity:
+two registered passkeys (seats 0 and 1) and a native X.509 identity from `ids/`
+(seat 2, `client0` by default). The coordinator and the parties key every client by
+its public key, however it authenticates, so nothing else changes: the browser
+voters open the regular voting page through the link, and their "waiting for
+other voters" count includes the native ballot.
+
+The operator page shows the native voter's command once the election runs:
+
+```sh
+./vote-native <execution-id> 1 --client client0 --seat 2   # 1 = yes, 0 = no
+```
+
+`vote-native` reads the mesh's addresses from the site's `config.json`, so it needs
+no API key or `client-env.sh`, only `../StoffelVM/target/release/stoffel-run`,
+`../programs/voting.stflb` (`./build-programs`) and the identity's files in `../ids`.
+It submits the vote, waits for the other two voters and prints the tally, which all
+three voters receive.
+
+A native voter must provide an input, as here: the parties only accept output-only
+clients that also open a QUIC route to them, which a browser cannot do but a native
+client could.
+
+### Flexible voting: any mix of browser and native clients
+
+`/voting-flex/start.html` generalizes the mixed example: for each of the three seats,
+the operator picks a browser voter (a registered passkey) or a native voter (an
+identity from `ids/`), so an election can have three, two, one or no browser voters.
+Browser voters all get the same link; each native voter gets its own command with its
+seat, e.g.:
+
+```sh
+./vote-native <execution-id> 1 --client client1 --seat 1
+```
+
+Loading registered voters is only needed when at least one seat is a browser seat;
+an all-native election needs neither passkeys nor browser TLS.

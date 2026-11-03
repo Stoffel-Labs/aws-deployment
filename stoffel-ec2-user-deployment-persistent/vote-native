@@ -1,0 +1,125 @@
+#!/bin/sh
+# Cast the native voter's ballot in a mixed election started from the voting-mixed operator
+# page (web/voting-mixed/start.html): two voters vote in their browsers with a passkey, and
+# this one votes with the native stoffel-run client and an X.509 identity from ../ids, in the
+# same execution.
+#
+# Unlike ./run-client, this needs no client-env.sh: the election was started from the web
+# page, not by ./run-program, so the coordinator/party addresses come straight from the hosted
+# site's public config.json (the same fixed Elastic IPs ./run-program reads - no API key or
+# AWS credentials needed).
+#
+# The client submits the vote to its seat's input index (seat s = input index s, which is how
+# the operator page lays out the roster), then waits for the tally and prints it. It only
+# returns once all three voters have voted.
+#
+# Requires ../StoffelVM/target/release/stoffel-run (cargo build --release in ../StoffelVM/)
+# and ../programs/voting.stflb matching what's staged (./build-programs).
+#
+# Usage: ./vote-native <execution-id> <1|0> [--client <name>] [--seat <n>]
+#   --client  identity in ../ids/pub/clients/<name>.crt + ../ids/priv/clients/<name>.der
+#             (default: client0); must be the one the operator page admitted
+#   --seat    the voter's seat (default: 2, the native seat on the operator page)
+set -e
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+DEFAULT_WEB_URL=$(sed -n 's/^DEFAULT_WEB_URL="\(.*\)"$/\1/p' "$DIR/run-program")
+WEB_URL="${WEB_URL:-$DEFAULT_WEB_URL}"
+
+usage() {
+    echo "Usage: $0 <execution-id> <1|0> [--client <name>] [--seat <n>]" >&2
+    exit 1
+}
+
+[ $# -lt 2 ] && usage
+EXECUTION_ID="$1"
+VOTE="$2"
+shift 2
+CLIENT="client0"
+SEAT=2
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --client) CLIENT="$2"; shift 2 ;;
+        --seat) SEAT="$2"; shift 2 ;;
+        *) echo "Unknown option: $1" >&2; usage ;;
+    esac
+done
+
+if ! echo "$EXECUTION_ID" | grep -qE '^[0-9a-f]{64}$'; then
+    echo "ERROR: the execution ID must be 64 lowercase hex characters" >&2
+    exit 1
+fi
+case "$VOTE" in
+    0|1) ;;
+    *) echo "ERROR: the vote must be 1 (yes) or 0 (no)" >&2; exit 1 ;;
+esac
+case "$SEAT" in
+    ''|*[!0-9]*) echo "ERROR: --seat must be a number" >&2; exit 1 ;;
+esac
+
+BINARY="$DIR/../StoffelVM/target/release/stoffel-run"
+PROGRAM_PATH="$DIR/../programs/voting.stflb"
+CERT="$DIR/../ids/pub/clients/$CLIENT.crt"
+KEY="$DIR/../ids/priv/clients/$CLIENT.der"
+for FILE in "$BINARY" "$PROGRAM_PATH" "$CERT" "$KEY"; do
+    if [ ! -f "$FILE" ]; then
+        echo "ERROR: $FILE not found" >&2
+        exit 1
+    fi
+done
+
+CONFIG=$(curl -sf "${WEB_URL%/}/shared/config.json") || {
+    echo "ERROR: could not fetch ${WEB_URL%/}/shared/config.json - set WEB_URL to the deployment's web site" >&2
+    exit 1
+}
+
+# Native (mutual-TLS) endpoints only: the coordinator on 31415 and party<i> on 16180+i, as
+# ./run-client uses - not the *_browser endpoints the browser voters connect to.
+ENDPOINTS=$(python3 -c "
+import json, re, sys
+endpoints = json.loads(sys.argv[1]).get('endpoints') or {}
+parties = sorted(
+    (int(m.group(1)), value.split(':')[0])
+    for key, value in endpoints.items()
+    for m in [re.fullmatch(r'party(\d+)', key)]
+    if m
+)
+if 'coordinator' not in endpoints or not parties:
+    sys.exit('config.json has no coordinator/party endpoints')
+print(endpoints['coordinator'].split(':')[0])
+print(len(parties))
+print(','.join(f'{ip}:{16180 + index}' for index, ip in parties))
+" "$CONFIG")
+COORD_IP=$(echo "$ENDPOINTS" | sed -n 1p)
+N_PARTIES=$(echo "$ENDPOINTS" | sed -n 2p)
+SERVERS=$(echo "$ENDPOINTS" | sed -n 3p)
+THRESHOLD="${THRESHOLD:-1}"
+
+LOG_DIR="$DIR/client-logs/$EXECUTION_ID"
+LOG="$LOG_DIR/native-$CLIENT.log"
+mkdir -p "$LOG_DIR"
+
+echo "Voting as $CLIENT (seat $SEAT) in execution $EXECUTION_ID - log: $LOG"
+echo "Waiting for the other voters and the tally..."
+RUST_BACKTRACE=1 "$BINARY" \
+    --client \
+    --program "$PROGRAM_PATH" \
+    --servers "$SERVERS" \
+    --n-parties "$N_PARTIES" \
+    --threshold "$THRESHOLD" \
+    --off-chain-coord "$COORD_IP:31415" \
+    --execution-id "$EXECUTION_ID" \
+    --cert "$CERT" \
+    --key "$KEY" \
+    --timestamp 0 \
+    --inputs "$VOTE" \
+    --client-index "$SEAT" \
+    --outputs 1 \
+    > "$LOG" 2>&1 || {
+    echo "ERROR: the native client failed; last lines of $LOG:" >&2
+    tail -n 20 "$LOG" >&2
+    exit 1
+}
+
+TALLY=$(sed -n 's/^outputs: //p' "$LOG" | tail -n 1)
+echo "Tally: ${TALLY:-<not found in $LOG>}"

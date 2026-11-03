@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#e8f1ec" />
+    <title>Start a mixed election · Stoffel</title>
+    <link rel="stylesheet" href="../voting/styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="masthead">
+        <a class="wordmark" href="../index.html" aria-label="Stoffel browser examples">
+          <span class="wordmark-mark" aria-hidden="true">S/5</span>
+          <span>Stoffel private voting</span>
+        </a>
+        <div class="network-state" aria-live="polite">
+          <span class="state-dot" id="state-dot"></span>
+          <span id="network-state">Enter deployment details</span>
+        </div>
+      </header>
+
+      <section class="hero" aria-labelledby="page-title">
+        <div class="hero-copy">
+          <p class="eyebrow">Operator only · two browsers + one native client</p>
+          <h1 id="page-title">Start a mixed election.</h1>
+          <p class="lede">
+            The same three-voter private tally as the
+            <a href="../voting/start.html">voting example</a>, but the third voter is not a
+            browser: it votes with the native <code>stoffel-run</code> client and an X.509
+            identity, in the same execution as two passkey voters in their browsers. This page
+            never sees any vote - it only calls the deployment's <code>POST /executions</code> API.
+          </p>
+        </div>
+      </section>
+
+      <section class="workbench">
+        <form class="ballot" id="start-form">
+          <div class="ballot-head">
+            <span>Deployment</span>
+            <span class="range-note">operator credentials</span>
+          </div>
+          <label class="text-field">
+            <span>API URL</span>
+            <input id="api-url" type="url" placeholder="https://xxxx.execute-api.region.amazonaws.com/prod" required />
+          </label>
+          <label class="text-field">
+            <span>API key</span>
+            <input id="api-key" type="password" autocomplete="off" placeholder="from ./get-api-key" required />
+          </label>
+          <button class="compute" id="load-voters-button" type="button">
+            <span>Load registered voters</span>
+          </button>
+
+          <div class="ballot-head">
+            <span>Browser voters</span>
+            <span class="range-note">registered passkeys, both distinct</span>
+          </div>
+          <label class="text-field">
+            <span>Voter 1 · browser · seat 0</span>
+            <select id="voter-0" required disabled>
+              <option value="">Load registered voters first</option>
+            </select>
+          </label>
+          <label class="text-field">
+            <span>Voter 2 · browser · seat 1</span>
+            <select id="voter-1" required disabled>
+              <option value="">Load registered voters first</option>
+            </select>
+          </label>
+
+          <div class="ballot-head">
+            <span>Native voter</span>
+            <span class="range-note">X.509 identity in ids/pub/clients</span>
+          </div>
+          <label class="text-field">
+            <span>Voter 3 · native client · seat 2</span>
+            <input id="native-client" type="text" value="client0" pattern="[A-Za-z0-9_\-]+" required />
+          </label>
+
+          <button class="compute" id="start-button" type="submit" disabled>
+            <span>Start election</span>
+            <span aria-hidden="true">→</span>
+          </button>
+          <p class="form-note">
+            Uses the same <code>voting</code> program as the browser-only example
+            (<code>./upload-program voting</code>). The native identity must have been generated
+            into <code>ids/</code> and uploaded with <code>./upload-ids</code> + <code>./deploy</code>,
+            like any native client; the browser voters must be registered and materialized
+            (<code>./generate-registration-link</code>, <code>./materialize-registered-clients</code>).
+          </p>
+        </form>
+
+        <aside class="result-panel" id="result-panel" hidden>
+          <div class="result-label">Execution</div>
+          <div class="result-proof">
+            <label class="text-field text-field-tight">
+              <span>Execution ID</span>
+              <input id="result-execution-id" type="text" readonly />
+            </label>
+            <button class="compute copy-link" id="copy-execution-id" type="button">
+              <span>Copy</span>
+            </button>
+            <label class="text-field text-field-tight">
+              <span>Send this link to voters 1 and 2 (browsers)</span>
+              <input id="vote-link" type="text" readonly />
+            </label>
+            <button class="compute copy-link" id="copy-link" type="button">
+              <span>Copy</span>
+            </button>
+            <label class="text-field text-field-tight">
+              <span>Voter 3 runs this in stoffel-ec2-user-deployment-persistent (1 = yes, 0 = no)</span>
+              <input id="native-command" type="text" readonly />
+            </label>
+            <button class="compute copy-link" id="copy-command" type="button">
+              <span>Copy</span>
+            </button>
+            <div class="qr-code-wrap">
+              <span class="qr-code-label">Or scan to open the browser link</span>
+              <div class="qr-code" id="vote-qr-code" aria-label="QR code for the vote link"></div>
+            </div>
+          </div>
+        </aside>
+
+        <p class="form-note" id="cancelled-note" hidden>
+          That election was cancelled. Pick voters and start a new one whenever you're ready.
+        </p>
+      </section>
+
+      <p class="form-note" id="result-error" role="alert" hidden></p>
+    </main>
+
+    <script src="../shared/qrcode.js"></script>
+    <script type="module" src="./start.js"></script>
+  </body>
+</html>
