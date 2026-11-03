@@ -383,6 +383,30 @@ print('\n'.join(lines))
 COORD_ADDR="${COORD_PRIVATE_IP}:31415"
 BOOTSTRAP_ADDR="${PARTY0_PRIVATE_IP}:9000"
 
+# Stop every old party container before any new one starts. Each party's start script
+# below only replaces its container after its own downloads and image pull, so without
+# this a new follower can start while the old party0 is still up: it then registers with
+# the old bootnode, which still holds the completed session for this same pool ID and
+# answers with the old mesh at once, and the new bootnode never sees all N parties.
+echo "Stopping old party containers..."
+IDX=0
+while [ "$IDX" -le "$LAST_PARTY" ]; do
+    eval "INSTANCE=\$PARTY_INSTANCE_$IDX"
+    SCRIPT=$(mktemp)
+    printf 'docker rm -f %s >/dev/null 2>&1 || true\n' "$CONTAINER_NAME" > "$SCRIPT"
+    STOP_ID=$(send_ssm "$INSTANCE" "$SCRIPT")
+    rm -f "$SCRIPT"
+    eval "STOP_ID_$IDX=\$STOP_ID"
+    IDX=$((IDX + 1))
+done
+IDX=0
+while [ "$IDX" -le "$LAST_PARTY" ]; do
+    eval "INSTANCE=\$PARTY_INSTANCE_$IDX"
+    eval "STOP_ID=\$STOP_ID_$IDX"
+    wait_ssm "$INSTANCE" "$STOP_ID" "stop party${IDX}" 120 >/dev/null
+    IDX=$((IDX + 1))
+done
+
 # party0 is the leader/bootnode: its own "standing node ready:" line is
 # printed only after every party has registered with it (StoffelVM's
 # discovery/bootnode.rs "Mesh ready" gate), so it must never be launched-
