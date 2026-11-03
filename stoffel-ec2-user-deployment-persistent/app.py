@@ -379,7 +379,16 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
         instance = ec2.Instance(
             self, "CoordInstance",
             instance_type=ec2.InstanceType(self.COORD_INSTANCE_TYPE),
-            machine_image=ec2.MachineImage.latest_amazon_linux2023(cpu_type=ec2.AmazonLinuxCpuType.ARM_64),
+            # cached_in_context pins the AMI ID in cdk.context.json at first
+            # synth. Without it CloudFormation re-resolves the "latest AL2023"
+            # SSM parameter on every deploy, so the first `cdk deploy` after
+            # AWS publishes a new AMI silently replaces every instance (fresh
+            # control journals, wiped standing state) - invisible in `cdk
+            # diff`, since the template itself doesn't change. To move to a
+            # newer AMI deliberately: `npx cdk context --reset <key>`.
+            machine_image=ec2.MachineImage.latest_amazon_linux2023(
+                cpu_type=ec2.AmazonLinuxCpuType.ARM_64, cached_in_context=True,
+            ),
             vpc=vpc,
             vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PUBLIC),
             security_group=sg,
@@ -414,7 +423,10 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
         instance = ec2.Instance(
             self, f"Party{party_id}Instance",
             instance_type=ec2.InstanceType(self.NODE_INSTANCE_TYPE),
-            machine_image=ec2.MachineImage.latest_amazon_linux2023(cpu_type=ec2.AmazonLinuxCpuType.ARM_64),
+            # Pinned - see _add_coordinator.
+            machine_image=ec2.MachineImage.latest_amazon_linux2023(
+                cpu_type=ec2.AmazonLinuxCpuType.ARM_64, cached_in_context=True,
+            ),
             vpc=vpc,
             vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PUBLIC),
             security_group=sg,

@@ -1,0 +1,88 @@
+#!/bin/sh
+# Moves the instances' pinned AMI (see app.py's cached_in_context=True) to
+# the latest Amazon Linux 2023 image, or to the one given with --ami, by
+# rewriting the AMI ID cached in cdk.context.json. It only edits that file;
+# nothing changes in AWS until you deploy.
+#
+# Deploying a new AMI REPLACES the coordinator and every party instance:
+# every execution in flight is killed and all standing state on the
+# instances (control journals, preprocessing) is lost. The Elastic IPs move
+# over to the new instances, so endpoints stay the same. Afterwards:
+#   npx cdk diff          # should show the ImageId change / replacements
+#   cdk deploy            # or ./cdk-deploy-reuse-images to skip image builds
+#   ./deploy              # restart the mesh on the new instances
+# and commit cdk.context.json, so every operator deploys the same AMI.
+#
+# Usage: ./update-ami [--check] [--ami <ami-id>]
+#   --check       only show the pinned and latest AMI, change nothing
+#   --ami <id>    pin this AMI instead of the latest one
+set -e
+
+CHECK=0
+TARGET_AMI=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --check) CHECK=1; shift ;;
+        --ami) TARGET_AMI="$2"; shift 2 ;;
+        *) echo "Unknown option: $1" >&2; exit 1 ;;
+    esac
+done
+
+cd "$(dirname "$0")"
+CONTEXT_FILE="cdk.context.json"
+
+# The key CDK caches the AMI lookup under, e.g.
+# ssm:account=<id>:parameterName=/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.1-arm64:region=eu-north-1
+KEY=$(python3 - "$CONTEXT_FILE" <<'EOF'
+import json, sys
+keys = [k for k in json.load(open(sys.argv[1]))
+        if k.startswith("ssm:") and "/aws/service/ami-amazon-linux-latest/" in k]
+if len(keys) != 1:
+    sys.exit(f"ERROR: expected exactly one cached AMI lookup in {sys.argv[1]}, found {len(keys)}"
+             " - run `npx cdk synth` once to create it")
+print(keys[0])
+EOF
+)
+PARAMETER=$(echo "$KEY" | sed 's/.*:parameterName=\([^:]*\):.*/\1/')
+REGION=$(echo "$KEY" | sed 's/.*:region=//')
+PINNED_AMI=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$CONTEXT_FILE" "$KEY")
+
+if [ -z "$TARGET_AMI" ]; then
+    TARGET_AMI=$(aws ssm get-parameter --region "$REGION" --name "$PARAMETER" \
+        --query Parameter.Value --output text)
+fi
+
+describe() {
+    aws ec2 describe-images --region "$REGION" --image-ids "$1" \
+        --query 'Images[0].[Name,CreationDate]' --output text 2>/dev/null \
+        || echo "(not found in $REGION)"
+}
+
+echo "Pinned AMI: $PINNED_AMI  $(describe "$PINNED_AMI")"
+echo "Target AMI: $TARGET_AMI  $(describe "$TARGET_AMI")"
+
+if [ "$PINNED_AMI" = "$TARGET_AMI" ]; then
+    echo "Already pinned to the target AMI - nothing to do."
+    exit 0
+fi
+if [ "$CHECK" = 1 ]; then
+    echo "Run ./update-ami without --check to pin the target AMI."
+    exit 0
+fi
+
+python3 - "$CONTEXT_FILE" "$KEY" "$TARGET_AMI" <<'EOF'
+import json, sys
+path, key, ami = sys.argv[1:]
+context = json.load(open(path))
+context[key] = ami
+with open(path, "w") as f:
+    f.write(json.dumps(context, indent=2) + "\n")
+EOF
+
+echo
+echo "Pinned $TARGET_AMI in $CONTEXT_FILE."
+echo "Deploying it REPLACES every instance and kills all running executions. Next:"
+echo "  npx cdk diff"
+echo "  cdk deploy        # or ./cdk-deploy-reuse-images"
+echo "  ./deploy"
+echo "  git commit $CONTEXT_FILE"

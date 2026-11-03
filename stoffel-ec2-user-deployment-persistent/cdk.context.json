@@ -3,5 +3,6 @@
     "eu-north-1a",
     "eu-north-1b",
     "eu-north-1c"
-  ]
+  ],
+  "ssm:account=304931607458:parameterName=/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.1-arm64:region=eu-north-1": "ami-04e0c7320ad3a3a48"
 }
