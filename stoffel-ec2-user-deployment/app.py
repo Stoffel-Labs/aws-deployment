@@ -160,7 +160,7 @@ class StoffelEc2UserDeploymentStack(Stack):
             self, "PartyImage",
             directory="../StoffelVM",
             platform=ecr_assets.Platform.LINUX_AMD64,
-            file="Dockerfile.benchmark-flexible",
+            file="Dockerfile.benchmark",
         )
 
         uploads_bucket = self._add_uploads_bucket()
