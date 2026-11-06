@@ -13,6 +13,9 @@ import { WebauthnSession } from "./webauthn-session.js";
 
 const textEncoder = new TextEncoder();
 
+/** How long `bind()` waits for a party to register the execution. */
+const PARTY_REGISTRATION_TIMEOUT_MS = 30_000;
+
 let wasmInitPromise = null;
 function ensureWasmInit() {
   if (!wasmInitPromise) wasmInitPromise = init();
@@ -221,14 +224,29 @@ export class StoffelBrowserClient {
       this.partyConnections.map(async (party) => {
         let binding = await this.identity.getBinding(this.executionId, party.role);
         if (binding) return;
-        const response = await party.socket.call("browser_bind_webauthn_identity", [
-          {
-            client_identity: coordinatorBinding.clientIdentity,
-            assertion: assertionPayload,
-            ecdsa_public_key: ecdsaPublicKeyBytes,
-            ecdh_public_key: ecdhPublicKeyBytes,
+        // Parties register an execution independently, so the coordinator can admit this
+        // client while a slower party has not registered it yet. Only that error is retried:
+        // a party that rejects this client for any other reason fails the bind immediately.
+        const response = await poll(
+          `Waiting for ${party.role} to register the execution`,
+          async () => {
+            try {
+              return await party.socket.call("browser_bind_webauthn_identity", [
+                {
+                  execution_id: hexToExecutionIdBytes(this.executionId),
+                  client_identity: coordinatorBinding.clientIdentity,
+                  assertion: assertionPayload,
+                  ecdsa_public_key: ecdsaPublicKeyBytes,
+                  ecdh_public_key: ecdhPublicKeyBytes,
+                },
+              ]);
+            } catch (error) {
+              if (/execution is not registered/i.test(error.message)) return null;
+              throw error;
+            }
           },
-        ]);
+          { timeoutMs: PARTY_REGISTRATION_TIMEOUT_MS },
+        );
         binding = {
           sessionToken: response.session_token,
           clientIdentity: response.client_identity,
