@@ -1,0 +1,54 @@
+#!/bin/sh
+# Cancel a running or still-preparing execution on the standing mesh, by
+# publishing a `cancel` control command to every party (same mechanism as
+# ./run's `prepare`). Doesn't touch the containers.
+#
+# Usage: ./cancel [execution-id]
+#   Defaults to the execution the last successful ./run admitted.
+set -e
+. "$(dirname "$0")/common"
+. "$DIR/control"
+
+EXECUTION_ID="${1:-$(cat "$STANDING_STATE/last-execution-id" 2>/dev/null || true)}"
+if [ -z "$EXECUTION_ID" ]; then
+    echo "Usage: $0 [execution-id]  (no previous ./run execution to default to)" >&2
+    exit 1
+fi
+if ! echo "$EXECUTION_ID" | grep -qE '^[0-9a-f]{64}$'; then
+    echo "ERROR: execution id must be 64 lowercase hex characters" >&2
+    exit 1
+fi
+
+load_standing_env
+
+PAYLOAD=$(python3 -c "
+import json, sys
+print(json.dumps({'operation': 'cancel', 'execution_id': sys.argv[1]}, separators=(',', ':')))
+" "$EXECUTION_ID")
+
+echo "Cancelling execution $EXECUTION_ID..."
+FAILED=0
+IDX=0
+while [ "$IDX" -le "$LAST_PARTY" ]; do
+    ACK=$(publish_command "$IDX" "$PAYLOAD")
+    DEADLINE=$(($(date +%s) + 30))
+    while [ ! -f "$ACK" ]; do
+        if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+            echo "  party${IDX}: no acknowledgement within 30s" >&2
+            FAILED=1
+            break
+        fi
+        sleep 0.1
+    done
+    if [ -f "$ACK" ]; then
+        if grep -q '"outcome":"event"' "$ACK"; then
+            echo "  party${IDX}: cancel accepted"
+        else
+            echo "  party${IDX}: cancel REJECTED: $(cat "$ACK")" >&2
+            FAILED=1
+        fi
+    fi
+    IDX=$((IDX + 1))
+done
+
+[ "$FAILED" -eq 0 ]

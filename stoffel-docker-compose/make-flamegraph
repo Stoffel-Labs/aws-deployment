@@ -1,0 +1,107 @@
+#!/bin/sh
+set -e
+
+usage() {
+    echo "Usage: $0 <profile-file> [output.svg]" >&2
+    echo "  Collapses the @cpu_samples map in a bpftrace profile (written by" >&2
+    echo "  gen-docker-compose's bpftrace launch directly to" >&2
+    echo "  profiles/<RUN_TS>/<name>.bpftrace.txt via a bind mount — see" >&2
+    echo "  profile-pid.bt and run-nodes' RUN_TS — into folded-stack format and" >&2
+    echo "  renders it with flamegraph.pl into an SVG." >&2
+    echo "" >&2
+    echo "  Uses the ../flamegraph submodule (brendangregg/FlameGraph) by default." >&2
+    echo "  Override with \$FLAMEGRAPH_PL to use a different flamegraph.pl:" >&2
+    echo "    FLAMEGRAPH_PL=./FlameGraph/flamegraph.pl $0 profiles/<RUN_TS>/node0.bpftrace.txt" >&2
+    echo "" >&2
+    echo "  Note: user-stack frames only resolve to symbols if the image was" >&2
+    echo "  built with PROFILE_BUILD=true (frame pointers, unstripped binary" >&2
+    echo "  — the default, see gen-docker-compose) AND the container ran with" >&2
+    echo "  pid: host (also the default). Otherwise expect raw addresses in the" >&2
+    echo "  user (lower) half of the flame graph — kernel frames always resolve" >&2
+    echo "  via kallsyms regardless." >&2
+    echo "" >&2
+    echo "  Resolved user frames come back as bpftrace found them: Rust's" >&2
+    echo "  v0 mangled symbols (_RN...), not source names. If rustfilt is" >&2
+    echo "  on \$PATH (cargo install rustfilt), it's used automatically to" >&2
+    echo "  demangle them before rendering; otherwise expect mangled names." >&2
+    exit 1
+}
+
+case "$1" in -h|--help|"") usage ;; esac
+
+PROFILE="$1"
+[ -f "$PROFILE" ] || { echo "ERROR: $PROFILE not found" >&2; exit 1; }
+OUT_SVG="${2:-${PROFILE%.bpftrace.txt}.svg}"
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+DEFAULT_FLAMEGRAPH_PL="$SCRIPT_DIR/../flamegraph/flamegraph.pl"
+FLAMEGRAPH_PL="${FLAMEGRAPH_PL:-$DEFAULT_FLAMEGRAPH_PL}"
+if [ ! -f "$FLAMEGRAPH_PL" ]; then
+    FLAMEGRAPH_PL="$(command -v flamegraph.pl || true)"
+fi
+if [ -z "$FLAMEGRAPH_PL" ] || [ ! -f "$FLAMEGRAPH_PL" ]; then
+    echo "ERROR: flamegraph.pl not found at $DEFAULT_FLAMEGRAPH_PL (submodule initialized?)," >&2
+    echo "       not on \$PATH, and \$FLAMEGRAPH_PL not set." >&2
+    usage
+fi
+
+FOLDED=$(mktemp)
+trap 'rm -f "$FOLDED"' EXIT
+
+# The @cpu_samples map is printed as @cpu_samples[<kstack frames>, <ustack
+# frames>]: <count> (see profile-pid.bt) every 20s, cumulative (never
+# cleared) — so the LAST time a given stack appears in the file already
+# carries its final count; keeping "last occurrence wins" per unique stack
+# is equivalent to reading only the final flush, without needing to locate
+# its boundary.
+#
+# bpftrace prints each stack leaf-first (innermost frame first); folded
+# format wants root-first, so each half is reversed. The two halves are
+# joined user-root..user-leaf, then kernel-root..kernel-leaf, matching how
+# execution actually flows from userspace into the kernel.
+#
+# stackcollapse-bpftrace.pl (from the FlameGraph repo) isn't used here: it
+# only recognizes the anonymous @[...] map form, and would misparse the
+# ", " line between the kstack and ustack halves as a real frame.
+python3 -c "
+import re, sys
+
+text = open(sys.argv[1]).read()
+counts = {}
+for m in re.finditer(r'@cpu_samples\[(.*?)\]:\s*(\d+)', text, re.S):
+    body, count = m.group(1), int(m.group(2))
+    kpart, _, upart = body.partition(',')
+    kframes = [l.strip() for l in kpart.splitlines() if l.strip()]
+    uframes = [l.strip() for l in upart.splitlines() if l.strip()]
+    folded = list(reversed(uframes)) + list(reversed(kframes))
+    key = ';'.join(folded) if folded else '[unknown]'
+    counts[key] = count
+
+if not counts:
+    print('ERROR: no @cpu_samples entries found in ' + sys.argv[1], file=sys.stderr)
+    sys.exit(1)
+
+with open(sys.argv[2], 'w') as f:
+    for stack, count in counts.items():
+        f.write(f'{stack} {count}\n')
+" "$PROFILE" "$FOLDED"
+
+# bpftrace resolves user frames to their Rust v0-mangled symbol (_RN...) —
+# real names, just not demangled. rustfilt replaces mangled substrings
+# in-place wherever it finds them (semicolon-joined frames, trailing
+# +offset, all left alone), so this is safe to run unconditionally over
+# the whole folded file when the tool is available; best-effort otherwise,
+# same spirit as the flamegraph.pl lookup above.
+RUSTFILT="$(command -v rustfilt || true)"
+if [ -n "$RUSTFILT" ]; then
+    DEMANGLED=$(mktemp)
+    "$RUSTFILT" < "$FOLDED" > "$DEMANGLED"
+    mv "$DEMANGLED" "$FOLDED"
+else
+    echo "NOTE: rustfilt not found on \$PATH — user frames will show mangled" >&2
+    echo "      Rust symbols (_RN...) instead of source names. Install with:" >&2
+    echo "      cargo install rustfilt" >&2
+fi
+
+perl "$FLAMEGRAPH_PL" "$FOLDED" > "$OUT_SVG"
+echo "Wrote $OUT_SVG"

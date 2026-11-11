@@ -1,0 +1,63 @@
+#!/usr/bin/env bpftrace
+
+/*
+ * Per-PID variant of StoffelVM/docker/profile.bt (see that file for the
+ * full always-on-profiling design — periodic flush, @cpu_samples +
+ * @syscall_latency_us maps, etc.). Used instead of profile.bt here because
+ * this deployment runs every party AND the coordinator as sibling
+ * containers on one shared kernel, all with pid: host (needed for ustack
+ * symbol resolution — see gen-docker-compose). profile.bt filters on
+ * `comm == str($1)`, a global, kernel-wide match: since every party
+ * container's process is literally named "stoffel-run" (same for
+ * "run-coord"), that filter would silently mix every party's samples into
+ * every other party's profile file.
+ *
+ * Filtering on the exact PID instead isolates each container's own
+ * samples. The PID is captured by gen-docker-compose's command wrapper via
+ * `$!` right after backgrounding entrypoint.sh — with pid: host the
+ * container's shell already lives in the host PID namespace, so that PID
+ * is the real one bpftrace's `pid` builtin sees, and it never changes
+ * afterward since entrypoint.sh always ends by `exec`ing into the real
+ * stoffel-run/run-coord binary (see entrypoint.sh's run_command).
+ */
+
+BEGIN
+{
+    printf("bpftrace profile started for pid=%d\n", $1);
+}
+
+profile:hz:49
+/pid == $1/
+{
+    @cpu_samples[kstack, ustack] = count();
+}
+
+tracepoint:raw_syscalls:sys_enter
+/pid == $1/
+{
+    @syscall_start[tid] = nsecs;
+    @syscall_nr[tid] = args->id;
+}
+
+tracepoint:raw_syscalls:sys_exit
+/pid == $1 && @syscall_start[tid]/
+{
+    @syscall_latency_us[@syscall_nr[tid]] = hist((nsecs - @syscall_start[tid]) / 1000);
+    delete(@syscall_start[tid]);
+    delete(@syscall_nr[tid]);
+}
+
+interval:s:20
+{
+    time("\n[bpftrace flush %H:%M:%S]\n");
+    print(@cpu_samples);
+    print(@syscall_latency_us);
+}
+
+END
+{
+    print(@cpu_samples);
+    print(@syscall_latency_us);
+    clear(@syscall_start);
+    clear(@syscall_nr);
+}

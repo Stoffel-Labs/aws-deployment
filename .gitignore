@@ -26,3 +26,4 @@ ids/*
 src/*
 mp-spdz-fargate-deployment/programs/*
 browser-tls-cert/
+stoffel-docker-compose/state/

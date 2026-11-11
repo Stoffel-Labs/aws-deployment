@@ -1,0 +1,213 @@
+#!/bin/sh
+# Admit and start one execution on the running standing mesh (./deploy).
+# Never touches the containers: it drops a `prepare` control command into
+# every party's control directory and waits for the resulting events - the
+# admission protocol StoffelVM/docker/standing-concurrency/acceptance.py uses,
+# run directly against the bind-mounted state/standing/control/.
+#
+# Usage: ./run <program-or-program-id> [--entry <name>] [--n-clients <n>]
+#              [--clients cert0.crt:0,cert1.crt:1,...] [--coordination-timeout <seconds>]
+#
+#   <program>            a name in ../programs/ (staged beforehand with
+#                         ./upload-program + ./deploy), or a 64-hex program ID
+#   --n-clients N        admits client0.crt..client(N-1).crt from ../ids/pub/clients
+#                         at manifest slots 0..N-1 (default: 0, no clients)
+#   --clients <spec>     explicit certificate:slot pairs, overrides --n-clients
+#                         (e.g. for an output-only client)
+#
+# On success, the execution ID and program are saved for ./run-client,
+# ./run-with-clients and ./cancel.
+set -e
+. "$(dirname "$0")/common"
+. "$DIR/control"
+
+usage() {
+    echo "Usage: $0 <program-or-program-id> [--entry <name>] [--n-clients <n>] [--clients cert0.crt:0,...] [--coordination-timeout <seconds>]" >&2
+    exit 1
+}
+
+PROGRAM_ARG="${1:?$(usage)}"; shift
+
+ENTRY="main"
+N_CLIENTS=0
+CLIENTS_OVERRIDE=""
+COORDINATION_TIMEOUT=120
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --entry) ENTRY="$2"; shift 2 ;;
+        --n-clients) N_CLIENTS="$2"; shift 2 ;;
+        --clients) CLIENTS_OVERRIDE="$2"; shift 2 ;;
+        --coordination-timeout) COORDINATION_TIMEOUT="$2"; shift 2 ;;
+        *) echo "Unknown option: $1" >&2; usage ;;
+    esac
+done
+case "$COORDINATION_TIMEOUT" in ''|*[!0-9]*) echo "Invalid --coordination-timeout: $COORDINATION_TIMEOUT" >&2; exit 1 ;; esac
+case "$N_CLIENTS" in ''|*[!0-9]*) echo "Invalid --n-clients: $N_CLIENTS" >&2; exit 1 ;; esac
+
+load_standing_env
+
+# Program ID: a 64-hex digest as is, otherwise hashed from ../programs/ the
+# same way ./upload-program and StandingProgramCatalog::load do.
+PROGRAM_BASENAME=""
+if echo "$PROGRAM_ARG" | grep -qE '^[0-9a-f]{64}$'; then
+    PROGRAM_ID="$PROGRAM_ARG"
+else
+    resolve_program "$PROGRAM_ARG"
+    PROGRAM_ID=$(program_id || true)
+    if [ -z "$PROGRAM_ID" ]; then
+        echo "ERROR: could not derive a program ID for $PROGRAM_PATH" >&2
+        exit 1
+    fi
+    if [ ! -f "$STANDING_STATE/programs/$PROGRAM_ID.stflb" ]; then
+        echo "WARNING: $PROGRAM_BASENAME isn't staged - run ./upload-program $PROGRAM_BASENAME and ./deploy first" >&2
+    fi
+fi
+
+# Client roster: JSON array of {certificate, manifest_slot}.
+if [ -n "$CLIENTS_OVERRIDE" ]; then
+    CLIENTS_JSON=$(python3 -c "
+import json, sys
+clients = []
+for item in sys.argv[1].split(','):
+    cert, slot = item.split(':')
+    clients.append({'certificate': cert, 'manifest_slot': int(slot)})
+print(json.dumps(clients))
+" "$CLIENTS_OVERRIDE")
+else
+    CLIENTS_JSON=$(python3 -c "
+import json, os, sys
+n, clients_dir = int(sys.argv[1]), sys.argv[2]
+certs = [f'client{i}.crt' for i in range(n)]
+missing = [c for c in certs if not os.path.isfile(os.path.join(clients_dir, c))]
+if missing:
+    sys.exit(f'ERROR: {missing[0]} not found in {clients_dir}')
+print(json.dumps([{'certificate': c, 'manifest_slot': i} for i, c in enumerate(certs)]))
+" "$N_CLIENTS" "$REPO/ids/pub/clients")
+fi
+
+EXECUTION_ID=$(openssl rand -hex 32)
+while echo "$EXECUTION_ID" | grep -qE '^0+$'; do
+    EXECUTION_ID=$(openssl rand -hex 32)
+done
+
+PAYLOAD=$(python3 -c "
+import json, sys
+execution_id, program_id, entry, clients_json = sys.argv[1:5]
+print(json.dumps({
+    'operation': 'prepare',
+    'admission': {
+        'execution_id': execution_id,
+        'program_id': program_id,
+        'entry': entry,
+        'clients': json.loads(clients_json),
+    },
+}, separators=(',', ':')))
+" "$EXECUTION_ID" "$PROGRAM_ID" "$ENTRY" "$CLIENTS_JSON")
+
+echo "Admitting execution..."
+echo "  execution id: $EXECUTION_ID"
+echo "  program id:   $PROGRAM_ID"
+echo "  entry:        $ENTRY"
+echo "  clients:      $N_CLIENTS${CLIENTS_OVERRIDE:+ (explicit: $CLIENTS_OVERRIDE)}"
+
+IDX=0
+while [ "$IDX" -le "$LAST_PARTY" ]; do
+    eval "ACK_$IDX=\$(publish_command \"\$IDX\" \"\$PAYLOAD\")"
+    IDX=$((IDX + 1))
+done
+
+# Wait for every party's acknowledgement (accepted or rejected).
+FAILED=0
+DEADLINE=$(($(date +%s) + 30))
+until {
+    ALL=1; IDX=0
+    while [ "$IDX" -le "$LAST_PARTY" ]; do
+        eval "[ -f \"\$ACK_$IDX\" ]" || ALL=0
+        IDX=$((IDX + 1))
+    done
+    [ "$ALL" = 1 ]
+}; do
+    if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+        echo "ERROR: timed out waiting for command acknowledgement on at least one party" >&2
+        FAILED=1
+        break
+    fi
+    sleep 0.1
+done
+
+if [ "$FAILED" -eq 0 ]; then
+    IDX=0
+    while [ "$IDX" -le "$LAST_PARTY" ]; do
+        eval "ACK=\$ACK_$IDX"
+        if grep -q '"outcome":"event"' "$ACK"; then
+            echo "  party${IDX}: acknowledged"
+        else
+            echo "  party${IDX}: REJECTED: $(cat "$ACK")" >&2
+            FAILED=1
+        fi
+        IDX=$((IDX + 1))
+    done
+fi
+
+# Once accepted, wait for each party's async ready/failed/cancelled event.
+terminal_event() {
+    _events="$(party_events_dir "$1")"
+    for _kind in ready failed cancelled; do
+        if [ -f "$_events/async-${EXECUTION_ID}-${_kind}.json" ]; then
+            echo "$_kind"
+            return
+        fi
+    done
+}
+
+if [ "$FAILED" -eq 0 ]; then
+    DEADLINE=$(($(date +%s) + COORDINATION_TIMEOUT))
+    until {
+        ALL=1; IDX=0
+        while [ "$IDX" -le "$LAST_PARTY" ]; do
+            [ -n "$(terminal_event "$IDX")" ] || ALL=0
+            IDX=$((IDX + 1))
+        done
+        [ "$ALL" = 1 ]
+    }; do
+        if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+            echo "ERROR: timed out waiting for the execution to become ready on at least one party" >&2
+            FAILED=1
+            break
+        fi
+        sleep 0.1
+    done
+
+    IDX=0
+    while [ "$IDX" -le "$LAST_PARTY" ]; do
+        EVENTS="$(party_events_dir "$IDX")"
+        case "$(terminal_event "$IDX")" in
+            ready)     echo "  party${IDX}: ready" ;;
+            failed)    echo "  party${IDX}: FAILED: $(cat "$EVENTS/async-${EXECUTION_ID}-failed.json")" >&2; FAILED=1 ;;
+            cancelled) echo "  party${IDX}: CANCELLED: $(cat "$EVENTS/async-${EXECUTION_ID}-cancelled.json")" >&2; FAILED=1 ;;
+            *)         echo "  party${IDX}: still not ready after ${COORDINATION_TIMEOUT}s" >&2 ;;
+        esac
+        IDX=$((IDX + 1))
+    done
+fi
+
+if [ "$FAILED" -ne 0 ]; then
+    echo "Admission failed - cancelling execution $EXECUTION_ID on every party (best-effort)." >&2
+    "$DIR/cancel" "$EXECUTION_ID" >/dev/null 2>&1 || true
+    exit 1
+fi
+
+echo "$EXECUTION_ID" > "$STANDING_STATE/last-execution-id"
+# run-client reads the client-I/O manifest from the program file; a bare
+# program-ID admission has none to record, so drop any stale one.
+if [ -n "$PROGRAM_BASENAME" ]; then
+    echo "$PROGRAM_BASENAME" > "$STANDING_STATE/last-program"
+else
+    rm -f "$STANDING_STATE/last-program"
+fi
+set_current_mode standing
+
+echo ""
+echo "Execution ${EXECUTION_ID} is ready on all ${NUM_PARTIES} parties."
+echo "Run a client with, e.g.:  ./run-client 0 \"7\""
+echo "(cancel it early with ./cancel)"

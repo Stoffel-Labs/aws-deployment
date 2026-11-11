@@ -1,0 +1,136 @@
+#!/bin/sh
+# Run one Stoffel client as a container on the cluster's own network (see the
+# "client" service in the generated docker-compose.yml). Being on that
+# network is what makes --delay work: tc netem only shapes a container's own
+# interface.
+#
+# Usage: ./run-client <client_id> [inputs [client_index]] [--outputs <n>] [--program <name>]
+#                     [--execution-id <id>] [--slot <n>] [--delay <ms>] [--one-off|--standing]
+#   Input client:  ./run-client 0 "1,2,3"
+#   Output-only:   ./run-client 0 --outputs 2
+#
+# Targets the cluster most recently started or used (./run-nodes, ./deploy or
+# ./run) unless --one-off/--standing says otherwise, and takes its topology
+# from there - so no --num-parties/--threshold. Defaults:
+#   one-off:  the program and execution ID ./run-nodes started
+#   standing: the program and execution ID the last ./run admitted
+#
+# The client authenticates with ../ids client<client_id>. With a coordinator
+# it reserves its inputs at client_index (default: client_id), the first of
+# its global input slots. Without one (./run-nodes --no-coord), it connects to
+# the parties directly and is identified by its manifest slot instead
+# (--slot, default: client_id); client_index doesn't apply.
+#
+# --delay <ms> shapes only this client's own traffic, on top of whatever
+# --delay the cluster was started with.
+
+set -e
+. "$(dirname "$0")/common"
+
+usage() {
+    echo "Usage: $0 <client_id> [inputs [client_index]] [--outputs <n>] [--program <name>] [--execution-id <id>] [--slot <n>] [--delay <ms>] [--one-off|--standing]" >&2
+    exit 1
+}
+
+CLIENT_ID="${1:?$(usage)}"; shift
+
+INPUTS=""
+CLIENT_INDEX=""
+OUTPUTS=""
+ARG_PROGRAM=""
+ARG_EXECUTION_ID=""
+SLOT=""
+NET_DELAY=""
+MODE=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --outputs)      OUTPUTS="$2";      shift 2 ;;
+        --program)      ARG_PROGRAM="$2";      shift 2 ;;
+        --execution-id) ARG_EXECUTION_ID="$2"; shift 2 ;;
+        --slot)         SLOT="$2";         shift 2 ;;
+        --delay)        NET_DELAY="$2";    shift 2 ;;
+        --one-off)      MODE=one-off;      shift ;;
+        --standing)     MODE=standing;     shift ;;
+        -*) echo "Unknown option: $1" >&2; usage ;;
+        *)
+            if [ -z "$INPUTS" ]; then INPUTS="$1"; else CLIENT_INDEX="$1"; fi
+            shift ;;
+    esac
+done
+MODE="${MODE:-$(current_mode)}"
+
+case "$MODE" in
+    one-off)
+        [ -f "$ONE_OFF_STATE/env" ] || { echo "No one-off cluster yet - run ./run-nodes first" >&2; exit 1; }
+        . "$ONE_OFF_STATE/env"
+        SUBNET=172.28
+        PROGRAM="${ARG_PROGRAM:-$PROGRAM}"
+        EXECUTION_ID="${ARG_EXECUTION_ID:-$EXECUTION_ID}"
+        PROJECT="$ONE_OFF_PROJECT"; COMPOSE_FILE="$ONE_OFF_COMPOSE"
+        ;;
+    standing)
+        [ -f "$STANDING_STATE/env" ] || { echo "No standing mesh yet - run ./deploy first" >&2; exit 1; }
+        . "$STANDING_STATE/env"
+        WITH_COORD=1
+        SUBNET=172.29
+        PROGRAM="$ARG_PROGRAM"
+        EXECUTION_ID="$ARG_EXECUTION_ID"
+        if [ -z "$PROGRAM" ]; then
+            PROGRAM=$(cat "$STANDING_STATE/last-program" 2>/dev/null || true)
+            [ -n "$PROGRAM" ] || { echo "Missing --program (no program from a previous ./run)" >&2; exit 1; }
+        fi
+        if [ -z "$EXECUTION_ID" ]; then
+            EXECUTION_ID=$(cat "$STANDING_STATE/last-execution-id" 2>/dev/null || true)
+            [ -n "$EXECUTION_ID" ] || { echo "Missing --execution-id (no execution from a previous ./run)" >&2; exit 1; }
+        fi
+        PROJECT="$STANDING_PROJECT"; COMPOSE_FILE="$STANDING_COMPOSE"
+        ;;
+    *) echo "No cluster yet - start one with ./run-nodes or ./deploy" >&2; exit 1 ;;
+esac
+
+resolve_program "$PROGRAM"
+
+# Party addresses on the cluster network (gen-docker-compose's party_ip):
+# with a coordinator, each party's RPC port; without one, each party's QUIC
+# endpoint - its bind port, or bind port + 1000 for the leader, which also
+# runs the bootnode on its bind port.
+SERVERS=""
+i=0
+while [ "$i" -lt "$NUM_PARTIES" ]; do
+    if [ "$WITH_COORD" = 1 ]; then
+        PORT=$((16180 + i))
+    elif [ "$i" -eq 0 ]; then
+        PORT=10000
+    else
+        PORT=$((9000 + i))
+    fi
+    SERVERS="${SERVERS:+$SERVERS,}$SUBNET.0.$((10 + i)):$PORT"
+    i=$((i + 1))
+done
+
+set -- \
+    --client \
+    --program "/app/programs/$PROGRAM_BASENAME" \
+    --servers "$SERVERS" \
+    --n-parties "$NUM_PARTIES" \
+    --threshold "$THRESHOLD" \
+    --execution-id "$EXECUTION_ID" \
+    --cert "/app/ids/pub/clients/client${CLIENT_ID}.crt" \
+    --key "/app/ids/priv/clients/client${CLIENT_ID}.der"
+
+if [ "$WITH_COORD" = 1 ]; then
+    set -- "$@" --off-chain-coord "$SUBNET.0.5:31415" --timestamp 0
+    [ -n "$INPUTS" ] && set -- "$@" --client-index "${CLIENT_INDEX:-$CLIENT_ID}"
+    [ -n "$SLOT" ] && set -- "$@" --client-slot "$SLOT"
+else
+    set -- "$@" --client-slot "${SLOT:-$CLIENT_ID}"
+fi
+
+[ -n "$INPUTS" ] && set -- "$@" --inputs "$INPUTS"
+[ -n "$OUTPUTS" ] && set -- "$@" --outputs "$OUTPUTS"
+
+export NET_DELAY
+# --build: `docker compose run` never rebuilds an existing image on its own,
+# so without it the client would silently keep running old code after a
+# source change. With an unchanged source it's a fast, cached no-op.
+exec docker compose --project-name "$PROJECT" -f "$COMPOSE_FILE" --profile tools run --rm --build -e NET_DELAY -e RUST_BACKTRACE=1 client "$@"

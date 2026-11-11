@@ -1,0 +1,162 @@
+#!/bin/sh
+# Start a fresh one-off cluster: every party (and, unless --no-coord, a
+# --one-off coordinator) runs <program> exactly once and then exits. The
+# previous one-off cluster's containers and preprocessing volumes are torn
+# down first, and docker-compose.yml is regenerated (./gen-docker-compose) to
+# match --num-parties/--threshold/--no-coord. A running standing mesh
+# (./deploy) is a separate Compose project and isn't touched.
+#
+# Usage: ./run-nodes <program> [--no-coord] [--n-input-clients <n>] [--client-input-count <n>]
+#                    [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>]
+#                    [--wait-for-clients <n>] [--loss <pct>] [--bandwidth <mbit>] [--delay <ms>]
+#   e.g. ./run-nodes client_mul --n-input-clients 4 --client-input-count 3 --num-parties 7 --threshold 2
+#        ./run-nodes client_mul --no-coord --n-input-clients 2
+#
+# <program> is a name in ../programs/ (built by ../build-programs), with or
+# without .stflb.
+#
+# --n-input-clients N (default 0) admits client0..client(N-1) from
+# ../ids/pub/clients: the parties' --expected-clients (a certificate
+# allowlist, with or without a coordinator) and the coordinator's
+# --output-clients. Without a coordinator the parties also wait for those N
+# direct clients (--wait-for-clients, HoneyBadger only), unless
+# --wait-for-clients says otherwise.
+#
+# Then start clients with ./run-client, or do both at once with
+# ./run-with-clients. ./get-results collects timings and pings afterwards.
+
+set -e
+. "$(dirname "$0")/common"
+
+usage() {
+    echo "Usage: $0 <program> [--no-coord] [--n-input-clients <n>] [--client-input-count <n>] [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>] [--wait-for-clients <n>] [--loss <pct>] [--bandwidth <mbit>] [--delay <ms>]" >&2
+    exit 1
+}
+
+PROGRAM="${1:?$(usage)}"; shift
+
+WITH_COORD=1
+NET_LOSS=""
+NET_BANDWIDTH=""
+NET_DELAY=""
+N_INPUT_CLIENTS=0
+STOFFEL_CLIENT_INPUT_COUNT=""
+STOFFEL_MPC_BACKEND="honeybadger"
+STOFFEL_MPC_CURVE="bls12-381"
+STOFFEL_WAIT_FOR_CLIENTS=""
+NUM_PARTIES=5
+THRESHOLD=1
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --no-coord)           WITH_COORD=0;                      shift ;;
+        --loss)               NET_LOSS="$2";                     shift 2 ;;
+        --bandwidth)          NET_BANDWIDTH="$2";                shift 2 ;;
+        --delay)              NET_DELAY="$2";                    shift 2 ;;
+        --n-input-clients)    N_INPUT_CLIENTS="$2";              shift 2 ;;
+        --client-input-count) STOFFEL_CLIENT_INPUT_COUNT="$2";   shift 2 ;;
+        --curve)              STOFFEL_MPC_CURVE="$2";            shift 2 ;;
+        --wait-for-clients)   STOFFEL_WAIT_FOR_CLIENTS="$2";     shift 2 ;;
+        --num-parties)        NUM_PARTIES="$2";                  shift 2 ;;
+        --threshold)          THRESHOLD="$2";                    shift 2 ;;
+        --backend)
+            case "$2" in
+                avss|honeybadger) STOFFEL_MPC_BACKEND="$2" ;;
+                *) echo "Invalid backend: $2 (expected avss or honeybadger)" >&2; usage ;;
+            esac
+            shift 2 ;;
+        *) echo "Unknown option: $1" >&2; usage ;;
+    esac
+done
+
+resolve_program "$PROGRAM"
+
+for v in "$THRESHOLD" "$NUM_PARTIES" "$N_INPUT_CLIENTS"; do
+    case "$v" in ''|*[!0-9]*) echo "Invalid number: $v" >&2; usage ;; esac
+done
+MIN_PARTIES=$((2 * THRESHOLD + 1))
+if [ "$NUM_PARTIES" -lt "$MIN_PARTIES" ]; then
+    echo "Invalid --num-parties: $NUM_PARTIES (must be at least $MIN_PARTIES for threshold $THRESHOLD)" >&2
+    usage
+fi
+
+# Client roster: client0..client(N-1).crt. Passed at `docker compose up` time
+# (and to gen-docker-compose for the coordinator's --n-inputs), never stored.
+STOFFEL_EXPECTED_CLIENTS=""
+i=0
+while [ "$i" -lt "$N_INPUT_CLIENTS" ]; do
+    if [ ! -f "$REPO/ids/pub/clients/client$i.crt" ]; then
+        echo "ERROR: ../ids/pub/clients/client$i.crt not found (--n-input-clients $N_INPUT_CLIENTS)" >&2
+        exit 1
+    fi
+    STOFFEL_EXPECTED_CLIENTS="${STOFFEL_EXPECTED_CLIENTS:+$STOFFEL_EXPECTED_CLIENTS,}/app/ids/pub/clients/client$i.crt"
+    i=$((i + 1))
+done
+if [ "$WITH_COORD" = 0 ] && [ -z "$STOFFEL_WAIT_FOR_CLIENTS" ] && [ "$N_INPUT_CLIENTS" -gt 0 ]; then
+    STOFFEL_WAIT_FOR_CLIENTS="$N_INPUT_CLIENTS"
+fi
+if [ "$WITH_COORD" = 0 ] && [ -n "$STOFFEL_WAIT_FOR_CLIENTS" ] && [ "$STOFFEL_MPC_BACKEND" = avss ]; then
+    echo "WARNING: without a coordinator, client inputs (--wait-for-clients) are HoneyBadger-only" >&2
+fi
+
+export STOFFEL_PROGRAM="/app/programs/$PROGRAM_BASENAME"
+export STOFFEL_EXECUTION_ID="$ONE_OFF_EXECUTION_ID"
+export NET_LOSS NET_BANDWIDTH NET_DELAY
+export STOFFEL_MPC_BACKEND STOFFEL_MPC_CURVE
+export STOFFEL_WAIT_FOR_CLIENTS STOFFEL_CLIENT_INPUT_COUNT STOFFEL_EXPECTED_CLIENTS
+
+echo "Starting one-off Stoffel cluster..."
+echo "  program:       ${PROGRAM_BASENAME}"
+if [ "$WITH_COORD" = 1 ]; then echo "  coordinator:   yes"; else echo "  coordinator:   no"; fi
+echo "  parties:       ${NUM_PARTIES}"
+echo "  threshold:     ${THRESHOLD}"
+echo "  backend:       ${STOFFEL_MPC_BACKEND}"
+echo "  curve:         ${STOFFEL_MPC_CURVE}"
+echo "  input clients: ${N_INPUT_CLIENTS}"
+[ -n "$STOFFEL_CLIENT_INPUT_COUNT" ] && echo "  inputs/client: ${STOFFEL_CLIENT_INPUT_COUNT}"
+[ -n "$STOFFEL_WAIT_FOR_CLIENTS" ]   && echo "  wait for:      ${STOFFEL_WAIT_FOR_CLIENTS} clients"
+[ -n "$NET_LOSS" ]                   && echo "  packet loss:   ${NET_LOSS}%"
+[ -n "$NET_BANDWIDTH" ]              && echo "  bandwidth cap: ${NET_BANDWIDTH} mbit/s"
+[ -n "$NET_DELAY" ]                  && echo "  network delay: ${NET_DELAY} ms"
+
+# RUN_TS names one invocation: logs/one-off/<RUN_TS>.txt, client-logs/<RUN_TS>/
+# and profiles/<RUN_TS>/ all belong to the same run.
+ENV_FILE="$ONE_OFF_STATE/env"
+
+# Snapshot the outgoing run's logs under its own RUN_TS, then tear it down
+# including its volumes - each party keeps preprocessing material in a named
+# volume that --force-recreate alone would keep. --profile tools also reaches
+# client containers still left over from ./run-client.
+if [ -f "$ONE_OFF_COMPOSE" ] && [ -n "$(compose_one_off ps -aq 2>/dev/null)" ]; then
+    mkdir -p "$DIR/logs/one-off"
+    PREV_RUN_TS=""
+    [ -f "$ENV_FILE" ] && PREV_RUN_TS=$(. "$ENV_FILE" && echo "$RUN_TS")
+    PREV_RUN_TS="${PREV_RUN_TS:-$(date -u +%Y-%m-%dT%H-%M-%SZ)}"
+    compose_one_off logs --timestamps > "$DIR/logs/one-off/$PREV_RUN_TS.txt" 2>&1 || true
+    echo "Saved previous run's logs to logs/one-off/$PREV_RUN_TS.txt"
+    compose_one_off --profile tools down -v --remove-orphans
+    echo "Cleared previous run's containers and preprocessing store"
+fi
+
+if [ "$WITH_COORD" = 1 ]; then
+    "$DIR/gen-docker-compose" --mode one-off --num-parties "$NUM_PARTIES" --threshold "$THRESHOLD"
+else
+    "$DIR/gen-docker-compose" --mode one-off --no-coord --num-parties "$NUM_PARTIES" --threshold "$THRESHOLD"
+fi
+
+RUN_TS="$(date -u +%Y-%m-%dT%H-%M-%SZ)"
+export RUN_TS
+cat > "$ENV_FILE" <<EOF
+RUN_TS="$RUN_TS"
+WITH_COORD=$WITH_COORD
+NUM_PARTIES=$NUM_PARTIES
+THRESHOLD=$THRESHOLD
+PROGRAM="$PROGRAM_BASENAME"
+EXECUTION_ID="$STOFFEL_EXECUTION_ID"
+EOF
+set_current_mode one-off
+
+# bpftrace output, written by each container through a bind mount; turn it
+# into a flame graph with ./make-flamegraph profiles/$RUN_TS/<name>.bpftrace.txt
+mkdir -p "$DIR/profiles/$RUN_TS"
+
+compose_one_off up -d --force-recreate --build

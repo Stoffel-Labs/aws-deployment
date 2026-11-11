@@ -1,0 +1,141 @@
+#!/bin/sh
+# (Re)start the standing mesh: a long-lived coordinator and every party as a
+# `stoffel-run --standing-node` container that stays up across many
+# executions. Standing nodes always need a coordinator.
+#
+# This is the only script that restarts the standing containers; ./run,
+# ./cancel and ./upload-program never touch them. Re-run it whenever you:
+#   - want programs staged with ./upload-program to become runnable (each
+#     standing node loads its program catalog once, at startup),
+#   - rotated ../ids,
+#   - changed StoffelVM/coordinator source, or
+#   - want a clean mesh.
+# Restarting interrupts every execution in flight.
+#
+# --num-parties/--threshold are fixed for the mesh's lifetime, unlike
+# ./run-nodes' per-run choice. Preprocessing (named volumes), the control
+# journals and staged programs (state/standing/) survive redeploys; only
+# `docker compose ... down -v`, which no script here runs, wipes the volumes.
+#
+# Usage: ./deploy [--num-parties <n>] [--threshold <t>] [--reservoir-burst-capacity <n>] [--ready-timeout <seconds>]
+set -e
+. "$(dirname "$0")/common"
+
+NUM_PARTIES=5
+THRESHOLD=1
+RESERVOIR_BURST_CAPACITY=9
+READY_TIMEOUT=180
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --num-parties) NUM_PARTIES="$2"; shift 2 ;;
+        --threshold) THRESHOLD="$2"; shift 2 ;;
+        --reservoir-burst-capacity) RESERVOIR_BURST_CAPACITY="$2"; shift 2 ;;
+        --ready-timeout) READY_TIMEOUT="$2"; shift 2 ;;
+        *) echo "Unknown option: $1" >&2; exit 1 ;;
+    esac
+done
+
+case "$NUM_PARTIES" in ''|*[!0-9]*) echo "Invalid --num-parties: $NUM_PARTIES" >&2; exit 1 ;; esac
+case "$THRESHOLD" in ''|*[!0-9]*) echo "Invalid --threshold: $THRESHOLD" >&2; exit 1 ;; esac
+MIN_PARTIES=$((2 * THRESHOLD + 1))
+if [ "$NUM_PARTIES" -lt "$MIN_PARTIES" ]; then
+    echo "Invalid --num-parties: $NUM_PARTIES (must be at least $MIN_PARTIES for threshold $THRESHOLD)" >&2
+    exit 1
+fi
+LAST_PARTY=$((NUM_PARTIES - 1))
+
+# Standing nodes refuse to start with an empty program catalog.
+if [ -z "$(ls "$STANDING_STATE/programs/" 2>/dev/null)" ]; then
+    echo "ERROR: no programs staged - stage at least one with ./upload-program first" >&2
+    exit 1
+fi
+
+# Pool ID: the mesh's identity. Preprocessing reservoirs are keyed off it
+# (standing_preproc_pool_program_id in StoffelVM), so it's generated once and
+# kept, unless STOFFEL_STANDING_POOL_ID overrides it.
+mkdir -p "$STANDING_STATE"
+POOL_ID_FILE="$STANDING_STATE/pool-id"
+if [ -n "${STOFFEL_STANDING_POOL_ID:-}" ]; then
+    POOL_ID="$STOFFEL_STANDING_POOL_ID"
+elif [ -f "$POOL_ID_FILE" ]; then
+    POOL_ID="$(cat "$POOL_ID_FILE")"
+else
+    POOL_ID="$(openssl rand -hex 32)"
+    echo "$POOL_ID" > "$POOL_ID_FILE"
+fi
+
+echo "Deploying standing mesh..."
+echo "  parties:   ${NUM_PARTIES}"
+echo "  threshold: ${THRESHOLD}"
+echo "  pool id:   ${POOL_ID}"
+
+# --party-cert-dir needs the roster's certificates named cert<n>.crt
+# (load_standing_party_public_keys in StoffelVM), while ../ids names them
+# node<n>.crt. Rebuilt on every deploy so it matches --num-parties.
+rm -rf "$STANDING_STATE/party-certs"
+mkdir -p "$STANDING_STATE/party-certs" "$STANDING_STATE/programs"
+IDX=0
+while [ "$IDX" -le "$LAST_PARTY" ]; do
+    cp "$REPO/ids/pub/nodes/node${IDX}.crt" "$STANDING_STATE/party-certs/cert${IDX}.crt"
+    mkdir -p "$STANDING_STATE/control/party${IDX}/commands" "$STANDING_STATE/control/party${IDX}/events/party${IDX}"
+    IDX=$((IDX + 1))
+done
+
+# Snapshot the outgoing mesh's logs before --force-recreate replaces it.
+if [ -f "$STANDING_COMPOSE" ] && [ -n "$(compose_standing ps -aq 2>/dev/null)" ]; then
+    mkdir -p "$DIR/logs/standing"
+    LOG_TIMESTAMP="$(date -u +%Y-%m-%dT%H-%M-%SZ)"
+    compose_standing logs --timestamps > "$DIR/logs/standing/$LOG_TIMESTAMP.txt" 2>&1 || true
+    echo "Saved previous mesh's logs to logs/standing/$LOG_TIMESTAMP.txt"
+fi
+
+"$DIR/gen-docker-compose" --mode standing --num-parties "$NUM_PARTIES" --threshold "$THRESHOLD" \
+    --pool-id "$POOL_ID" --reservoir-burst-capacity "$RESERVOIR_BURST_CAPACITY"
+
+# No `down -v`, unlike ./run-nodes: standing state is meant to survive.
+compose_standing up -d --build --force-recreate --remove-orphans
+
+echo "Waiting for coordinator..."
+DEADLINE=$(($(date +%s) + READY_TIMEOUT))
+until compose_standing logs coordinator 2>&1 | grep -q "Listening on"; do
+    if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+        echo "ERROR: coordinator did not report ready within ${READY_TIMEOUT}s" >&2
+        compose_standing logs coordinator 2>&1 | tail -n 100 >&2
+        exit 1
+    fi
+    sleep 1
+done
+echo "  ready"
+
+IDX=0
+while [ "$IDX" -le "$LAST_PARTY" ]; do
+    echo "Waiting for party${IDX}..."
+    DEADLINE=$(($(date +%s) + READY_TIMEOUT))
+    until compose_standing logs "party${IDX}" 2>&1 | grep -q "standing node ready:"; do
+        if ! compose_standing ps --status running --quiet "party${IDX}" | grep -q .; then
+            echo "ERROR: party${IDX} exited during startup" >&2
+            compose_standing logs "party${IDX}" 2>&1 | tail -n 150 >&2
+            exit 1
+        fi
+        if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+            echo "ERROR: party${IDX} did not report ready within ${READY_TIMEOUT}s" >&2
+            compose_standing logs "party${IDX}" 2>&1 | tail -n 150 >&2
+            exit 1
+        fi
+        sleep 1
+    done
+    echo "  ready"
+    IDX=$((IDX + 1))
+done
+
+cat > "$STANDING_STATE/env" <<EOF
+NUM_PARTIES=$NUM_PARTIES
+THRESHOLD=$THRESHOLD
+EOF
+set_current_mode standing
+
+echo ""
+echo "Standing mesh is up: coordinator + ${NUM_PARTIES} parties."
+echo "Stage programs with ./upload-program (then ./deploy again), start executions"
+echo "with ./run, and run clients with ./run-client or ./run-with-clients --standing."

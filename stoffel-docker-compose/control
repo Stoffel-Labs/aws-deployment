@@ -1,0 +1,35 @@
+# Standing-mesh control journal helpers, shared by ./run and ./cancel.
+# Sourced after ./common.
+
+# load_standing_env: NUM_PARTIES/THRESHOLD of the deployed mesh, plus LAST_PARTY.
+load_standing_env() {
+    if [ ! -f "$STANDING_STATE/env" ]; then
+        echo "No standing mesh yet - run ./deploy first" >&2
+        exit 1
+    fi
+    . "$STANDING_STATE/env"
+    LAST_PARTY=$((NUM_PARTIES - 1))
+}
+
+party_events_dir() {
+    echo "$STANDING_STATE/control/party$1/events/party$1"
+}
+
+# publish_command <party> <payload-json>: appends the payload to the party's
+# command journal and prints the path its acknowledgement will appear at.
+#
+# The sequence number is the party's next contiguous command number: the
+# count of its numerically named event files (async-* lifecycle events use a
+# disjoint name and never consume one - see write_async_event in StoffelVM's
+# standing_control.rs). Written to a temp file and renamed, so the party
+# never reads a partial command.
+publish_command() {
+    _events="$(party_events_dir "$1")"
+    _commands="$STANDING_STATE/control/party$1/commands"
+    mkdir -p "$_events" "$_commands"
+    _next=$(( $(ls -1 "$_events" 2>/dev/null | grep -vc '^async-' || true) + 1 ))
+    _seq=$(printf '%020d' "$_next")
+    printf '%s' "$2" > "$_commands/.tmp.$$.$1"
+    mv "$_commands/.tmp.$$.$1" "$_commands/$_seq.json"
+    echo "$_events/$_seq.json"
+}

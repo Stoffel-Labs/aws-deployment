@@ -1,0 +1,85 @@
+# Shared settings for the stoffel-docker-compose scripts. Sourced, not run:
+#   . "$(dirname "$0")/common"
+#
+# Two independent Compose projects live side by side, one per mode, each
+# with its own generated compose file, network and volumes:
+#   one-off   (stoffel-one-off):  ./run-nodes, ./run-with-clients - a fresh
+#             cluster per run, with or without a coordinator
+#   standing  (stoffel-standing): ./deploy, ./upload-program, ./run, ./cancel -
+#             a long-lived mesh that admits many executions
+# No host ports are published - clients run as containers on the cluster's
+# own network (see ./run-client) - so both can even run at the same time.
+#
+# Everything generated lives under state/ (gitignored); logs/, client-logs/
+# and profiles/ hold run output.
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$DIR/.." && pwd)"
+STATE="$DIR/state"
+ONE_OFF_STATE="$STATE/one-off"
+STANDING_STATE="$STATE/standing"
+
+ONE_OFF_PROJECT="stoffel-one-off"
+STANDING_PROJECT="stoffel-standing"
+ONE_OFF_COMPOSE="$ONE_OFF_STATE/docker-compose.yml"
+STANDING_COMPOSE="$STANDING_STATE/docker-compose.yml"
+
+# One-off runs serve exactly one execution, so they all use the same ID.
+ONE_OFF_EXECUTION_ID="0000000000000000000000000000000000000000000000000000000000000001"
+
+compose_one_off() {
+    docker compose --project-name "$ONE_OFF_PROJECT" -f "$ONE_OFF_COMPOSE" "$@"
+}
+
+compose_standing() {
+    docker compose --project-name "$STANDING_PROJECT" -f "$STANDING_COMPOSE" "$@"
+}
+
+# resolve_program <name|name.stflb>: sets PROGRAM_BASENAME and PROGRAM_PATH
+# for a program in ../programs/ (built by ../build-programs). Containers
+# only have ../programs mounted, so other locations aren't supported.
+resolve_program() {
+    case "$1" in
+        */*)
+            echo "ERROR: programs are looked up in ../programs/ by name, got a path: $1" >&2
+            echo "  copy or build it into ../programs/ and pass its name instead" >&2
+            exit 1 ;;
+        *.stflb) PROGRAM_BASENAME="$1" ;;
+        *)       PROGRAM_BASENAME="$1.stflb" ;;
+    esac
+    PROGRAM_PATH="$REPO/programs/$PROGRAM_BASENAME"
+    if [ ! -f "$PROGRAM_PATH" ]; then
+        echo "ERROR: $PROGRAM_PATH not found" >&2
+        echo "  run ../build-programs to build it" >&2
+        exit 1
+    fi
+}
+
+# program_id: prints the content ID standing nodes derive for
+# $PROGRAM_PATH (set by resolve_program). Uses a host build of stoffel-run
+# if there is one, otherwise one in a "stoffel-tools" image built from the
+# same Dockerfile and build args as the standing parties (so it shares their
+# layer cache and is quick once they're built).
+program_id() {
+    _binary="$REPO/StoffelVM/target/release/stoffel-run"
+    if [ -x "$_binary" ]; then
+        "$_binary" --print-program-id "$PROGRAM_PATH"
+    else
+        echo "Building stoffel-tools image to compute the program ID..." >&2
+        docker build -q -t stoffel-tools -f "$REPO/StoffelVM/Dockerfile.benchmark" \
+            --build-context coordinator="$REPO/stoffel-mpc-coordinator" "$REPO/StoffelVM" >/dev/null \
+            && docker run --rm --entrypoint /app/stoffel-run -v "$REPO/programs:/app/programs:ro" \
+                stoffel-tools --print-program-id "/app/programs/$PROGRAM_BASENAME"
+    fi | grep -Eo '[0-9a-f]{64}' | tail -n 1
+}
+
+# Which cluster ./run-client and ./run-with-clients target by default: the
+# one most recently started or used (written by run-nodes, deploy and run).
+set_current_mode() {
+    mkdir -p "$STATE"
+    echo "$1" > "$STATE/mode"
+}
+
+current_mode() {
+    cat "$STATE/mode" 2>/dev/null || true
+}
