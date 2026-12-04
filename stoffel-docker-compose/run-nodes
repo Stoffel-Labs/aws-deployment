@@ -22,6 +22,9 @@
 # direct clients (--wait-for-clients, HoneyBadger only), unless
 # --wait-for-clients says otherwise.
 #
+# Certificate trust comes from STOFFEL_COHORT_TRUST (self-signed, the default,
+# or pinned; see README and ./gen-cohort-ids). Pinned needs a coordinator.
+#
 # Then start clients with ./run-client, or do both at once with
 # ./run-with-clients. ./get-results collects timings and pings afterwards.
 
@@ -79,13 +82,19 @@ if [ "$NUM_PARTIES" -lt "$MIN_PARTIES" ]; then
     usage
 fi
 
+set_cohort_trust "${STOFFEL_COHORT_TRUST:-self-signed}"
+if [ "$COHORT_TRUST" = pinned ] && [ "$WITH_COORD" = 0 ]; then
+    echo "ERROR: STOFFEL_COHORT_TRUST=pinned needs a coordinator (drop --no-coord)" >&2
+    exit 1
+fi
+
 # Client roster: client0..client(N-1).crt. Passed at `docker compose up` time
 # (and to gen-docker-compose for the coordinator's --n-inputs), never stored.
 STOFFEL_EXPECTED_CLIENTS=""
 i=0
 while [ "$i" -lt "$N_INPUT_CLIENTS" ]; do
-    if [ ! -f "$REPO/ids/pub/clients/client$i.crt" ]; then
-        echo "ERROR: ../ids/pub/clients/client$i.crt not found (--n-input-clients $N_INPUT_CLIENTS)" >&2
+    if [ ! -f "$IDS_DIR/pub/clients/client$i.crt" ]; then
+        echo "ERROR: $IDS_DIR/pub/clients/client$i.crt not found (--n-input-clients $N_INPUT_CLIENTS)" >&2
         exit 1
     fi
     STOFFEL_EXPECTED_CLIENTS="${STOFFEL_EXPECTED_CLIENTS:+$STOFFEL_EXPECTED_CLIENTS,}/app/ids/pub/clients/client$i.crt"
@@ -112,6 +121,7 @@ echo "  threshold:     ${THRESHOLD}"
 echo "  backend:       ${STOFFEL_MPC_BACKEND}"
 echo "  curve:         ${STOFFEL_MPC_CURVE}"
 echo "  input clients: ${N_INPUT_CLIENTS}"
+echo "  cert trust:    ${COHORT_TRUST}"
 [ -n "$STOFFEL_CLIENT_INPUT_COUNT" ] && echo "  inputs/client: ${STOFFEL_CLIENT_INPUT_COUNT}"
 [ -n "$STOFFEL_WAIT_FOR_CLIENTS" ]   && echo "  wait for:      ${STOFFEL_WAIT_FOR_CLIENTS} clients"
 [ -n "$NET_LOSS" ]                   && echo "  packet loss:   ${NET_LOSS}%"
@@ -138,7 +148,8 @@ if [ -f "$ONE_OFF_COMPOSE" ] && [ -n "$(compose_one_off ps -aq 2>/dev/null)" ]; 
 fi
 
 if [ "$WITH_COORD" = 1 ]; then
-    "$DIR/gen-docker-compose" --mode one-off --num-parties "$NUM_PARTIES" --threshold "$THRESHOLD"
+    "$DIR/gen-docker-compose" --mode one-off --num-parties "$NUM_PARTIES" --threshold "$THRESHOLD" \
+        --cohort-trust "$COHORT_TRUST"
 else
     "$DIR/gen-docker-compose" --mode one-off --no-coord --num-parties "$NUM_PARTIES" --threshold "$THRESHOLD"
 fi
@@ -152,6 +163,7 @@ NUM_PARTIES=$NUM_PARTIES
 THRESHOLD=$THRESHOLD
 PROGRAM="$PROGRAM_BASENAME"
 EXECUTION_ID="$STOFFEL_EXECUTION_ID"
+COHORT_TRUST=$COHORT_TRUST
 EOF
 set_current_mode one-off
 

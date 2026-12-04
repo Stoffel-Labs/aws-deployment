@@ -24,6 +24,32 @@ STANDING_PROJECT="stoffel-standing"
 ONE_OFF_COMPOSE="$ONE_OFF_STATE/docker-compose.yml"
 STANDING_COMPOSE="$STANDING_STATE/docker-compose.yml"
 
+# Certificate trust, chosen when a cluster starts (STOFFEL_COHORT_TRUST for
+# ./run-nodes and ./deploy) and recorded as COHORT_TRUST in that mode's env file:
+#   self-signed (default)  ../ids, every process passes --allow-self-signed-cohort
+#   pinned                 state/cohort-ids from ./gen-cohort-ids, every process
+#                          pins stoffel-ca's root with --cohort-ca-root
+# Either way the coordinator and parties are addressed by their compose service
+# names (coordinator, party<i>), which the pinned certificates carry.
+COHORT_IDS="$STATE/cohort-ids"
+
+# set_cohort_trust <self-signed|pinned>: sets COHORT_TRUST and IDS_DIR (the
+# identity set mounted into the containers as /app/ids).
+set_cohort_trust() {
+    COHORT_TRUST="${1:-self-signed}"
+    case "$COHORT_TRUST" in
+        self-signed) IDS_DIR="$REPO/ids" ;;
+        pinned)
+            IDS_DIR="$COHORT_IDS"
+            if [ ! -f "$IDS_DIR/pub/cohort-ca.crt" ]; then
+                echo "ERROR: STOFFEL_COHORT_TRUST=pinned needs $IDS_DIR - run ./gen-cohort-ids first" >&2
+                exit 1
+            fi ;;
+        *) echo "ERROR: STOFFEL_COHORT_TRUST must be self-signed or pinned, got: $COHORT_TRUST" >&2
+           exit 1 ;;
+    esac
+}
+
 # One-off runs serve exactly one execution, so they all use the same ID.
 ONE_OFF_EXECUTION_ID="0000000000000000000000000000000000000000000000000000000000000001"
 

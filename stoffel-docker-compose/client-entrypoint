@@ -10,4 +10,7 @@ if [ -n "${NET_DELAY:-}" ]; then
         || echo "WARNING: tc failed — iproute2 may not be installed in the image" >&2
 fi
 
-exec /app/stoffel-run "$@"
+# Certificate trust flags for the cluster's --cohort-trust (set by
+# gen-docker-compose); intentionally word-split.
+# shellcheck disable=SC2086
+exec /app/stoffel-run "$@" ${STOFFEL_COHORT_TRUST_ARGS:-}

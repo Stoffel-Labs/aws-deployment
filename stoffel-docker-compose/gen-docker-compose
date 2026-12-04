@@ -20,6 +20,13 @@ Writes state/<mode>/docker-compose.yml by default ('-o -' for stdout). run-nodes
 deploy call this automatically. Bind mounts use absolute paths, since the file lives
 under state/ rather than next to the directories it mounts.
 
+Certificate trust (--cohort-trust, see README):
+  self-signed (default)  mounts ../ids; every process runs with --allow-self-signed-cohort
+  pinned                 mounts state/cohort-ids (./gen-cohort-ids); every process pins
+                         stoffel-ca's root with --cohort-ca-root
+Either way clients reach the coordinator and parties by their service names
+(coordinator, party<i>), which the pinned certificates carry.
+
 Per-run settings (program, client roster, netem, ...) are not baked in: they're read
 from the environment at `docker compose up` time, which run-nodes sets. The one
 exception is the one-off coordinator's --n-inputs/--output-clients, computed here from
@@ -37,6 +44,12 @@ STOFFELVM = os.path.join(REPO, "StoffelVM")
 COORDINATOR = os.path.join(REPO, "stoffel-mpc-coordinator")
 PROGRAMS = os.path.join(REPO, "programs")
 IDS = os.path.join(REPO, "ids")
+COHORT_IDS = os.path.join(SCRIPT_DIR, "state", "cohort-ids")
+COORD_ADDR = "coordinator:31415"
+# Container path of the pinned root inside the mounted identity set.
+COHORT_CA_ROOT = "/app/ids/pub/cohort-ca.crt"
+# Set by main() from --cohort-trust.
+TRUST_ARGS: list = []
 
 # Separate subnets so a one-off cluster and a standing mesh can coexist.
 SUBNETS = {"one-off": "172.28", "standing": "172.29"}
@@ -71,6 +84,18 @@ def coord_ip(mode: str) -> str:
 
 def party_ip(mode: str, i: int) -> str:
     return f"{SUBNETS[mode]}.0.{10 + i}"
+
+
+def trust_env():
+    """entrypoint.sh's equivalent of TRUST_ARGS, for the one-off parties."""
+    if TRUST_ARGS == ["--allow-self-signed-cohort"]:
+        return ['  STOFFEL_ALLOW_SELF_SIGNED_COHORT: "true"']
+    return [f'  STOFFEL_COHORT_CA_ROOT: "{COHORT_CA_ROOT}"']
+
+
+def command_args(args):
+    """Command-list lines for extra arguments."""
+    return [f'      - "{arg}"' for arg in args]
 
 
 def indent(lines, n):
@@ -122,6 +147,8 @@ def client_service(mode: str, profile_build: bool):
         "    cap_add: [NET_ADMIN]",
         "    environment:",
         '      NET_DELAY: "${NET_DELAY:-}"',
+        "      # Appended to every stoffel-run invocation by client-entrypoint.",
+        f'      STOFFEL_COHORT_TRUST_ARGS: "{" ".join(TRUST_ARGS)}"',
         "    volumes:",
         f"      - {PROGRAMS}:/app/programs:ro",
         f"      - {IDS}/pub:/app/ids/pub:ro",
@@ -230,7 +257,8 @@ def gen_one_off(n: int, t: int, with_coord: bool) -> str:
     ]
     if with_coord:
         lines += [
-            f'  STOFFEL_COORD_ADDR: "{coord_ip(mode)}:31415"',
+            f'  STOFFEL_COORD_ADDR: "{COORD_ADDR}"',
+        ] + trust_env() + [
             "  # The leader tells the --one-off coordinator to shut down after the last round.",
             '  STOFFEL_ONE_OFF: "true"',
         ]
@@ -294,7 +322,7 @@ def gen_one_off(n: int, t: int, with_coord: bool) -> str:
             f'      - "{t}"',
             "      - --n-inputs",
             f'      - "{n_inputs}"',
-        ]
+        ] + command_args(TRUST_ARGS)
         if expected_clients:
             lines += ["      - --output-clients", f'      - "{expected_clients}"']
         lines += [
@@ -409,7 +437,7 @@ def gen_standing(n: int, t: int, pool_id: str, burst: int) -> str:
         f'      - "{t}"',
         "      - --initial-mpc-nodes",
         f'      - "{node_certs}"',
-    ] + healthcheck(31415) + [
+    ] + command_args(TRUST_ARGS) + healthcheck(31415) + [
         "    networks:",
         "      stoffel:",
         f"        ipv4_address: {coord_ip(mode)}",
@@ -430,8 +458,9 @@ def gen_standing(n: int, t: int, pool_id: str, burst: int) -> str:
             "--party-cert-dir /app/standing-party-certs "
             f"--reservoir-burst-capacity {burst} "
             f"--pool-id {pool_id} "
-            f"--off-chain-coord {coord_ip(mode)}:31415 "
+            f"--off-chain-coord {COORD_ADDR} "
             f"--rpc-bind 0.0.0.0:{rpc_port} "
+            + " ".join(TRUST_ARGS) + " "
             + ("--leader " if i == 0 else f"--bootstrap {party_ip(mode, 0)}:9000 ")
             + f"--party-id {i} "
             f"--bind 0.0.0.0:{bind_port} "
@@ -485,9 +514,23 @@ def main():
     parser.add_argument("--threshold", type=int, default=1)
     parser.add_argument("--pool-id", help="standing only: nonzero 64-hex physical mesh identity")
     parser.add_argument("--reservoir-burst-capacity", type=int, default=9)
+    parser.add_argument("--cohort-trust", choices=["self-signed", "pinned"], default="self-signed",
+                        help="self-signed: ../ids; pinned: state/cohort-ids from ./gen-cohort-ids")
     parser.add_argument("-o", "--output", default=None,
                         help="output file (default: state/<mode>/docker-compose.yml; '-' for stdout)")
     args = parser.parse_args()
+
+    global IDS, TRUST_ARGS
+    if args.cohort_trust == "pinned":
+        if args.no_coord:
+            parser.error("--cohort-trust pinned needs a coordinator: without one, clients talk to "
+                         "the parties over QUIC, which the cohort root does not cover")
+        if not os.path.isfile(os.path.join(COHORT_IDS, "pub", "cohort-ca.crt")):
+            parser.error(f"--cohort-trust pinned needs {COHORT_IDS}: run ./gen-cohort-ids first")
+        IDS = COHORT_IDS
+        TRUST_ARGS = ["--cohort-ca-root", COHORT_CA_ROOT]
+    else:
+        TRUST_ARGS = ["--allow-self-signed-cohort"]
 
     if args.threshold < 0:
         parser.error("--threshold must be >= 0")
@@ -496,7 +539,7 @@ def main():
         parser.error(f"--num-parties must be at least {min_parties} for threshold {args.threshold}")
     limit = max_parties()
     if args.num_parties > limit:
-        parser.error(f"--num-parties must be at most {limit} (only {limit} node certs available in ../ids)")
+        parser.error(f"--num-parties must be at most {limit} (only {limit} node certs available in {IDS})")
 
     if args.mode == "one-off":
         if args.pool_id:

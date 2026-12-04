@@ -17,6 +17,9 @@
 # journals and staged programs (state/standing/) survive redeploys; only
 # `docker compose ... down -v`, which no script here runs, wipes the volumes.
 #
+# Certificate trust comes from STOFFEL_COHORT_TRUST (self-signed, the default,
+# or pinned; see README and ./gen-cohort-ids).
+#
 # Usage: ./deploy [--num-parties <n>] [--threshold <t>] [--reservoir-burst-capacity <n>] [--ready-timeout <seconds>]
 set -e
 . "$(dirname "$0")/common"
@@ -65,19 +68,22 @@ else
     echo "$POOL_ID" > "$POOL_ID_FILE"
 fi
 
+set_cohort_trust "${STOFFEL_COHORT_TRUST:-self-signed}"
+
 echo "Deploying standing mesh..."
 echo "  parties:   ${NUM_PARTIES}"
 echo "  threshold: ${THRESHOLD}"
 echo "  pool id:   ${POOL_ID}"
+echo "  trust:     ${COHORT_TRUST}"
 
 # --party-cert-dir needs the roster's certificates named cert<n>.crt
-# (load_standing_party_public_keys in StoffelVM), while ../ids names them
+# (load_standing_party_public_keys in StoffelVM), while the identity set names them
 # node<n>.crt. Rebuilt on every deploy so it matches --num-parties.
 rm -rf "$STANDING_STATE/party-certs"
 mkdir -p "$STANDING_STATE/party-certs" "$STANDING_STATE/programs"
 IDX=0
 while [ "$IDX" -le "$LAST_PARTY" ]; do
-    cp "$REPO/ids/pub/nodes/node${IDX}.crt" "$STANDING_STATE/party-certs/cert${IDX}.crt"
+    cp "$IDS_DIR/pub/nodes/node${IDX}.crt" "$STANDING_STATE/party-certs/cert${IDX}.crt"
     mkdir -p "$STANDING_STATE/control/party${IDX}/commands" "$STANDING_STATE/control/party${IDX}/events/party${IDX}"
     IDX=$((IDX + 1))
 done
@@ -91,7 +97,8 @@ if [ -f "$STANDING_COMPOSE" ] && [ -n "$(compose_standing ps -aq 2>/dev/null)" ]
 fi
 
 "$DIR/gen-docker-compose" --mode standing --num-parties "$NUM_PARTIES" --threshold "$THRESHOLD" \
-    --pool-id "$POOL_ID" --reservoir-burst-capacity "$RESERVOIR_BURST_CAPACITY"
+    --pool-id "$POOL_ID" --reservoir-burst-capacity "$RESERVOIR_BURST_CAPACITY" \
+    --cohort-trust "$COHORT_TRUST"
 
 # No `down -v`, unlike ./run-nodes: standing state is meant to survive.
 compose_standing up -d --build --force-recreate --remove-orphans
@@ -132,6 +139,7 @@ done
 cat > "$STANDING_STATE/env" <<EOF
 NUM_PARTIES=$NUM_PARTIES
 THRESHOLD=$THRESHOLD
+COHORT_TRUST=$COHORT_TRUST
 EOF
 set_current_mode standing
 

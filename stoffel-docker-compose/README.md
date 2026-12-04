@@ -20,7 +20,8 @@ network, so a one-off cluster and a standing mesh can run at the same time.
 ## Prerequisites
 
 - Docker running locally
-- Identity files in `../ids` (`nodes/node<i>`, `clients/client<i>`, `coord`)
+- Identity files in `../ids` (`nodes/node<i>`, `clients/client<i>`, `coord`), or
+  for pinned certificates a set from `./gen-cohort-ids` (see "Certificate trust")
 - Compiled programs in `../programs/` (`../build-programs`); scripts take a
   program by name, e.g. `client-prod` for `../programs/client-prod.stflb`
 
@@ -118,6 +119,46 @@ docker compose --project-name stoffel-standing -f state/standing/docker-compose.
 rm -rf state/standing
 ```
 
+## Certificate trust
+
+Every coordinator, party and client connection uses mutual TLS. Clients reach
+the coordinator and parties by their compose service names (`coordinator:31415`,
+`party<i>:<rpc-port>`). Which certificates are trusted is chosen when a cluster
+starts, with `STOFFEL_COHORT_TRUST`, and recorded in `state/<mode>/env` so
+`./run` and `./run-client` follow it:
+
+| `STOFFEL_COHORT_TRUST` | Identities | Every process runs with |
+|---|---|---|
+| `self-signed` (default) | `../ids` | `--allow-self-signed-cohort`: connections are encrypted, peers are not authenticated |
+| `pinned` | `state/cohort-ids` from `./gen-cohort-ids` | `--cohort-ca-root`: clients accept only coordinator/party certificates issued under stoffel-ca's root that name the service they dialed; the coordinator and parties accept only client certificates issued under it |
+
+```sh
+./gen-cohort-ids                                   # once; rerun with --force within 24 h of use
+STOFFEL_COHORT_TRUST=pinned ./run-with-clients client-prod 2 --client-input-count 2
+STOFFEL_COHORT_TRUST=pinned ./deploy               # standing mesh, then ./run and ./run-client as usual
+```
+
+`./gen-cohort-ids [--num-parties <n>] [--num-clients <n>] [--stoffel-ca <dir>] [--force]`
+runs a disposable stoffel-ca (default checkout: `../../stoffel-ca`, branch
+`impl/ca-mvp-astra-candidate` or later) in a privileged Linux container
+(`cohort-ca/`) and destroys it afterwards:
+
+- stoffel-ca provisions its own root and issues the **client** certificates
+  through its real flow: each client generates its key, AAS grants and admits
+  it, and the signer signs it. They are valid for 24 hours, stoffel-ca's maximum.
+- stoffel-ca cannot issue coordinator and party certificates yet, so those
+  (DNS names `coordinator` and `party<i>`, valid 30 days) are signed **outside
+  stoffel-ca with the issuer key read from the signer's custody**. This is an
+  interim, test-only shortcut: the key must not leave the CA in any real
+  deployment, and the step goes away once stoffel-ca issues infrastructure
+  certificates itself.
+
+Since the CA's state is discarded, nothing issued can be revoked or renewed;
+rerun `./gen-cohort-ids --force` for a fresh set and restart the cluster. Pinned
+mode needs a coordinator: without one, clients talk to the parties over QUIC,
+which the cohort root does not cover. The first run compiles stoffel-ca and
+takes several minutes.
+
 ## Clients
 
 `./run-client <client_id> [inputs [client_index]] [--outputs <n>] [--program <name>] [--execution-id <id>] [--slot <n>] [--delay <ms>] [--one-off|--standing]`
@@ -132,7 +173,8 @@ that client's traffic, independent of the cluster's `--delay`.
 |---|---|
 | `common`, `control` | Shared shell helpers (paths, Compose wrappers, control journal) |
 | `gen-docker-compose` | Generates the compose file for a mode; called by `run-nodes`/`deploy` |
-| `client-entrypoint` | Client container entrypoint (netem, then `stoffel-run --client`) |
+| `client-entrypoint` | Client container entrypoint (netem, then `stoffel-run --client` with the cluster's trust flags) |
+| `gen-cohort-ids`, `cohort-ca/` | Issues a pinned identity set with a disposable stoffel-ca (see "Certificate trust") |
 | `profile-pid.bt` | Per-PID bpftrace profile used by one-off containers |
-| `state/` (gitignored) | Generated compose files, current topology, standing pool ID, programs, party certs, control journals, last execution |
+| `state/` (gitignored) | Generated compose files, current topology and trust mode, standing pool ID, programs, party certs, control journals, last execution, `cohort-ids/` |
 | `logs/`, `client-logs/`, `profiles/` (gitignored) | Run output |

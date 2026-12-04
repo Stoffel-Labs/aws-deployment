@@ -10,7 +10,8 @@
 #
 #   <program>            a name in ../programs/ (staged beforehand with
 #                         ./upload-program + ./deploy), or a 64-hex program ID
-#   --n-clients N        admits client0.crt..client(N-1).crt from ../ids/pub/clients
+#   --n-clients N        admits client0.crt..client(N-1).crt from the mesh's identity
+#                         set (../ids, or state/cohort-ids when deployed pinned)
 #                         at manifest slots 0..N-1 (default: 0, no clients)
 #   --clients <spec>     explicit certificate:slot pairs, overrides --n-clients
 #                         (e.g. for an output-only client)
@@ -19,6 +20,11 @@
 # ./run-with-clients and ./cancel.
 set -e
 . "$(dirname "$0")/common"
+
+# Admit clients from the identity set the mesh was deployed with.
+MESH_TRUST=""
+[ -f "$STANDING_STATE/env" ] && MESH_TRUST=$(. "$STANDING_STATE/env" && echo "${COHORT_TRUST:-}")
+set_cohort_trust "${MESH_TRUST:-self-signed}"
 . "$DIR/control"
 
 usage() {
@@ -82,7 +88,7 @@ missing = [c for c in certs if not os.path.isfile(os.path.join(clients_dir, c))]
 if missing:
     sys.exit(f'ERROR: {missing[0]} not found in {clients_dir}')
 print(json.dumps([{'certificate': c, 'manifest_slot': i} for i, c in enumerate(certs)]))
-" "$N_CLIENTS" "$REPO/ids/pub/clients")
+" "$N_CLIENTS" "$IDS_DIR/pub/clients")
 fi
 
 EXECUTION_ID=$(openssl rand -hex 32)

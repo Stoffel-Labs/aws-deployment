@@ -1,0 +1,75 @@
+#!/bin/sh
+# Issue a cohort identity set with stoffel-ca, for running a cluster with real
+# certificate pinning (STOFFEL_COHORT_TRUST=pinned, see README).
+#
+# Usage: ./gen-cohort-ids [--num-parties <n>] [--num-clients <n>] [--stoffel-ca <dir>] [--force]
+#
+# Runs a disposable stoffel-ca (AAS, signer, PostgreSQL and the CA service) in a
+# privileged Linux container (cohort-ca/), then destroys it:
+#   - stoffel-ca provisions its own root and issues the client certificates
+#     through its real flow (client key generation, AAS grant and admission,
+#     signer signature),
+#   - coordinator and party certificates are signed outside stoffel-ca with the
+#     issuer key read from the signer's custody. This is an interim, test-only
+#     step until stoffel-ca issues infrastructure certificates itself; the key
+#     must not leave the CA in any real deployment.
+#
+# Writes state/cohort-ids/ with the same layout as ../ids, so the containers
+# mount it in place of ../ids:
+#   pub/cohort-ca.crt              stoffel-ca's root (DER), pinned by every process
+#   pub/coord.crt, priv/coord.der  coordinator, issued for DNS name "coordinator"
+#   pub/nodes/node<i>.crt,         party i, issued for DNS name "party<i>" (its
+#   priv/nodes/node<i>.der         compose service name)
+#   pub/clients/client<i>.crt,     client i, issued by stoffel-ca
+#   priv/clients/client<i>.der
+#
+# Client certificates are valid for 24 hours (stoffel-ca's maximum), party and
+# coordinator certificates for 30 days: rerun with --force to refresh. The CA
+# state is gone after the run, so nothing issued here can be revoked or renewed.
+#
+# Defaults: as many parties as ../ids has node certificates, 10 clients, and
+# the stoffel-ca checkout next to this repository (../stoffel-ca). Use the
+# impl/ca-mvp-astra-candidate branch or later.
+
+set -e
+. "$(dirname "$0")/common"
+
+NUM_PARTIES=$(ls "$REPO/ids/pub/nodes" | grep -cE '^node[0-9]+\.crt$')
+NUM_CLIENTS=10
+STOFFEL_CA="$(cd "$REPO/.." && pwd)/stoffel-ca"
+FORCE=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --num-parties) NUM_PARTIES="$2"; shift 2 ;;
+        --num-clients) NUM_CLIENTS="$2"; shift 2 ;;
+        --stoffel-ca)  STOFFEL_CA="$2";  shift 2 ;;
+        --force)       FORCE=1; shift ;;
+        *) echo "Usage: $0 [--num-parties <n>] [--num-clients <n>] [--stoffel-ca <dir>] [--force]" >&2
+           exit 1 ;;
+    esac
+done
+[ -f "$STOFFEL_CA/Cargo.toml" ] || { echo "ERROR: no stoffel-ca checkout at $STOFFEL_CA (--stoffel-ca)" >&2; exit 1; }
+
+if [ -e "$COHORT_IDS" ]; then
+    if [ "$FORCE" != 1 ]; then
+        echo "ERROR: $COHORT_IDS already exists (pass --force to replace it)" >&2
+        exit 1
+    fi
+    rm -rf "$COHORT_IDS"
+fi
+OUT_TMP="$STATE/cohort-ids.tmp"
+rm -rf "$OUT_TMP"
+mkdir -p "$OUT_TMP"
+
+echo "Building the stoffel-ca image from $STOFFEL_CA (first build compiles stoffel-ca)..."
+docker build -q -t stoffel-cohort-ca --build-context stoffelca="$STOFFEL_CA" "$DIR/cohort-ca" >/dev/null
+
+echo "Issuing $NUM_CLIENTS clients through stoffel-ca and signing the coordinator and $NUM_PARTIES parties..."
+# Privileged: stoffel-ca switches between numeric identities, checks peer
+# processes and runs PostgreSQL, like its own end-to-end test.
+docker run --rm --privileged -v "$OUT_TMP:/out" stoffel-cohort-ca \
+    --num-parties "$NUM_PARTIES" --num-clients "$NUM_CLIENTS"
+
+mv "$OUT_TMP" "$COHORT_IDS"
+echo "Wrote $COHORT_IDS"
+echo "Start a pinned cluster with STOFFEL_COHORT_TRUST=pinned ./run-nodes ... or ./deploy ..."

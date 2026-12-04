@@ -15,7 +15,8 @@
 #   one-off:  the program and execution ID ./run-nodes started
 #   standing: the program and execution ID the last ./run admitted
 #
-# The client authenticates with ../ids client<client_id>. With a coordinator
+# The client authenticates with client<client_id> from the cluster's identity
+# set (../ids, or state/cohort-ids for a pinned cluster). With a coordinator
 # it reserves its inputs at client_index (default: client_id), the first of
 # its global input slots. Without one (./run-nodes --no-coord), it connects to
 # the parties directly and is identified by its manifest slot instead
@@ -63,7 +64,6 @@ case "$MODE" in
     one-off)
         [ -f "$ONE_OFF_STATE/env" ] || { echo "No one-off cluster yet - run ./run-nodes first" >&2; exit 1; }
         . "$ONE_OFF_STATE/env"
-        SUBNET=172.28
         PROGRAM="${ARG_PROGRAM:-$PROGRAM}"
         EXECUTION_ID="${ARG_EXECUTION_ID:-$EXECUTION_ID}"
         PROJECT="$ONE_OFF_PROJECT"; COMPOSE_FILE="$ONE_OFF_COMPOSE"
@@ -72,7 +72,6 @@ case "$MODE" in
         [ -f "$STANDING_STATE/env" ] || { echo "No standing mesh yet - run ./deploy first" >&2; exit 1; }
         . "$STANDING_STATE/env"
         WITH_COORD=1
-        SUBNET=172.29
         PROGRAM="$ARG_PROGRAM"
         EXECUTION_ID="$ARG_EXECUTION_ID"
         if [ -z "$PROGRAM" ]; then
@@ -90,10 +89,11 @@ esac
 
 resolve_program "$PROGRAM"
 
-# Party addresses on the cluster network (gen-docker-compose's party_ip):
-# with a coordinator, each party's RPC port; without one, each party's QUIC
-# endpoint - its bind port, or bind port + 1000 for the leader, which also
-# runs the bootnode on its bind port.
+# Party addresses on the cluster network, by compose service name: with a
+# coordinator, each party's RPC port (a pinned cluster checks each party's
+# certificate against that name); without one, each party's QUIC endpoint -
+# its bind port, or bind port + 1000 for the leader, which also runs the
+# bootnode on its bind port.
 SERVERS=""
 i=0
 while [ "$i" -lt "$NUM_PARTIES" ]; do
@@ -104,7 +104,7 @@ while [ "$i" -lt "$NUM_PARTIES" ]; do
     else
         PORT=$((9000 + i))
     fi
-    SERVERS="${SERVERS:+$SERVERS,}$SUBNET.0.$((10 + i)):$PORT"
+    SERVERS="${SERVERS:+$SERVERS,}party$i:$PORT"
     i=$((i + 1))
 done
 
@@ -119,7 +119,7 @@ set -- \
     --key "/app/ids/priv/clients/client${CLIENT_ID}.der"
 
 if [ "$WITH_COORD" = 1 ]; then
-    set -- "$@" --off-chain-coord "$SUBNET.0.5:31415" --timestamp 0
+    set -- "$@" --off-chain-coord coordinator:31415 --timestamp 0
     [ -n "$INPUTS" ] && set -- "$@" --client-index "${CLIENT_INDEX:-$CLIENT_ID}"
     [ -n "$SLOT" ] && set -- "$@" --client-slot "$SLOT"
 else
