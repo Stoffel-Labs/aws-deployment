@@ -231,11 +231,15 @@ import sys
 (region, log_group, stream, image, bucket, auth_token, container, n, t, node_certs, ready_timeout,
  browser_enabled, browser_port, webauthn_rp_id) = sys.argv[1:15]
 registry = image.split('/')[0]
+# The coordinator and parties are addressed by IP address and use the self-signed
+# identities from ../ids, so certificate pinning (--cohort-ca-root) is off: an IP
+# address is only accepted with --allow-self-signed-cohort.
 run_coord_args = (
     '--addr 0.0.0.0 '
     f'--server-cert /app/ids/pub/coord.crt --server-key /app/ids/priv/coord.der '
     f'--n {n} --t {t} '
-    f'--initial-mpc-nodes {node_certs}'
+    f'--initial-mpc-nodes {node_certs} '
+    '--allow-self-signed-cohort'
 )
 browser_volume = ''
 if browser_enabled:
@@ -320,6 +324,8 @@ run_args = (
     f'--pool-id {pool_id} '
     f'--off-chain-coord {coord_addr} '
     f'--rpc-bind 0.0.0.0:{rpc_port} '
+    # IP-addressed with ../ids' self-signed identities: see run_coord_args above.
+    '--allow-self-signed-cohort '
     f'{leader_args} {bootstrap_args} '
     f'--party-id {party_id} '
     f'--bind 0.0.0.0:{bind_port} '

@@ -29,6 +29,16 @@ Users can only ask to *run* a program the operator has already staged (`GET
 
 New programs can be added by creating `*.stfl` and `Stoffel.toml` files under a new directory in `src/`.
 
+### Certificate trust
+
+The coordinator, the parties and native clients (`run-client`, `vote-native`) are
+addressed by IP address and use the self-signed identities from `../ids`, so they
+all run with `--allow-self-signed-cohort`: TLS encrypts every connection but does
+not authenticate the peer. Pinning a cohort CA root (`--cohort-ca-root`) requires
+addressing the coordinator and parties by the DNS names their certificates carry;
+stoffel-run accepts IP addresses only when self-signed certificates are allowed.
+See StoffelVM's README, "Cohort CA root and endpoint addressing".
+
 ## Operator workflow
 
 ```sh

@@ -108,6 +108,7 @@ RUST_BACKTRACE=1 "$BINARY" \
     --n-parties "$N_PARTIES" \
     --threshold "$THRESHOLD" \
     --off-chain-coord "$COORD_IP:31415" \
+    --allow-self-signed-cohort \
     --execution-id "$EXECUTION_ID" \
     --cert "$CERT" \
     --key "$KEY" \
