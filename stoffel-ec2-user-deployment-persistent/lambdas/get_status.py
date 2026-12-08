@@ -26,6 +26,7 @@ def handler(event, context):
         "program_id": item.get("program_id"),
         "program_name": item.get("program_name"),
         "entry": item.get("entry"),
+        "admission": item.get("admission", "pre-registered"),
         "clients": item.get("clients"),
         "created_at": item.get("created_at"),
         "admitted_at": item.get("admitted_at"),

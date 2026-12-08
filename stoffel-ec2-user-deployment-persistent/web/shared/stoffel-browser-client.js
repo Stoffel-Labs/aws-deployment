@@ -143,6 +143,12 @@ export class StoffelBrowserClient {
    * @param {WebauthnSession} [options.identity] an already-constructed `WebauthnSession`,
    *   for a caller that wants to share one across multiple `StoffelBrowserClient`s or
    *   configure it beyond what `persistence` alone covers
+   * @param {"pre-registered"|"open"} [options.admission] how the execution admits clients.
+   *   `"pre-registered"` (the default) binds a registered passkey with one WebAuthn prompt.
+   *   `"open"` binds without any prompt: the session's own ECDSA key is this client's identity,
+   *   and the coordinator gives it a free client slot (see `browser_bind_open_identity`)
+   * @param {number} [options.clientSlot] open admission only: the slot to ask for instead of
+   *   the lowest free one
    */
   constructor({
     executionId,
@@ -152,7 +158,14 @@ export class StoffelBrowserClient {
     threshold,
     persistence,
     identity,
+    admission = "pre-registered",
+    clientSlot,
   }) {
+    if (admission !== "pre-registered" && admission !== "open") {
+      throw new Error(`unknown admission "${admission}" - expected "pre-registered" or "open"`);
+    }
+    this.admission = admission;
+    this.clientSlot = clientSlot;
     this.executionId = executionId;
     this.coordinatorUrl = coordinatorUrl;
     this.partyUrls = partyUrls;
@@ -189,30 +202,15 @@ export class StoffelBrowserClient {
   async bind() {
     await ensureWasmInit();
 
-    const material = await this.identity.getBindMaterial(this.executionId);
-    const assertionPayload = {
-      authenticator_data: toBytesArray(material.assertion.authenticatorData),
-      client_data_json: toBytesArray(material.assertion.clientDataJson),
-      signature: toBytesArray(material.assertion.signature),
-    };
-    const ecdsaPublicKeyBytes = toBytesArray(material.ecdsaPublicKey);
-    const ecdhPublicKeyBytes = toBytesArray(material.ecdhPublicKey);
+    const executionIdBytes = hexToExecutionIdBytes(this.executionId);
+    const { material, bindMethod, coordinatorParams, partyParams } =
+      this.admission === "open"
+        ? await this._openBindRequests(executionIdBytes)
+        : await this._webauthnBindRequests(executionIdBytes);
 
     let coordinatorBinding = await this.identity.getBinding(this.executionId, "coordinator");
     if (!coordinatorBinding) {
-      const response = await this.coordinator.call("browser_bind_webauthn_identity", [
-        {
-          execution_id: hexToExecutionIdBytes(this.executionId),
-          assertion: assertionPayload,
-          // material.credentialId is undefined for bind material persisted before this field
-          // existed (e.g. IndexedDB from an older page load) - send empty, which the
-          // coordinator's `!credential_id.is_empty()` check treats as "no index lookup,
-          // fall back to the roster scan" rather than an error.
-          credential_id: toBytesArray(material.credentialId || new Uint8Array()),
-          ecdsa_public_key: ecdsaPublicKeyBytes,
-          ecdh_public_key: ecdhPublicKeyBytes,
-        },
-      ]);
+      const response = await this.coordinator.call(bindMethod, [coordinatorParams]);
       coordinatorBinding = {
         sessionToken: response.session_token,
         clientIdentity: response.client_identity,
@@ -231,15 +229,7 @@ export class StoffelBrowserClient {
           `Waiting for ${party.role} to register the execution`,
           async () => {
             try {
-              return await party.socket.call("browser_bind_webauthn_identity", [
-                {
-                  execution_id: hexToExecutionIdBytes(this.executionId),
-                  client_identity: coordinatorBinding.clientIdentity,
-                  assertion: assertionPayload,
-                  ecdsa_public_key: ecdsaPublicKeyBytes,
-                  ecdh_public_key: ecdhPublicKeyBytes,
-                },
-              ]);
+              return await party.socket.call(bindMethod, [partyParams(coordinatorBinding)]);
             } catch (error) {
               if (/execution is not registered/i.test(error.message)) return null;
               throw error;
@@ -271,6 +261,64 @@ export class StoffelBrowserClient {
     // nonce-uniqueness - random nonces don't need that); a fixed, stable key
     // per identity/execution is all that's needed for that.
     this._signLockKey = `stoffel:webauthn-session:sign-lock:${bytesHex(material.ecdsaPublicKey)}:${this.executionId}`;
+  }
+
+  /** The bind requests for a pre-registered execution: one WebAuthn assertion (at most one
+   * prompt per session) covering this session's keys, resolved by the coordinator against the
+   * execution's registered identities. */
+  async _webauthnBindRequests(executionIdBytes) {
+    const material = await this.identity.getBindMaterial(this.executionId);
+    const assertion = {
+      authenticator_data: toBytesArray(material.assertion.authenticatorData),
+      client_data_json: toBytesArray(material.assertion.clientDataJson),
+      signature: toBytesArray(material.assertion.signature),
+    };
+    const ecdsaPublicKey = toBytesArray(material.ecdsaPublicKey);
+    const ecdhPublicKey = toBytesArray(material.ecdhPublicKey);
+    return {
+      material,
+      bindMethod: "browser_bind_webauthn_identity",
+      coordinatorParams: {
+        execution_id: executionIdBytes,
+        assertion,
+        // material.credentialId is undefined for bind material persisted before this field
+        // existed (e.g. IndexedDB from an older page load) - send empty, which the
+        // coordinator's `!credential_id.is_empty()` check treats as "no index lookup,
+        // fall back to the roster scan" rather than an error.
+        credential_id: toBytesArray(material.credentialId || new Uint8Array()),
+        ecdsa_public_key: ecdsaPublicKey,
+        ecdh_public_key: ecdhPublicKey,
+      },
+      partyParams: (coordinatorBinding) => ({
+        execution_id: executionIdBytes,
+        client_identity: coordinatorBinding.clientIdentity,
+        assertion,
+        ecdsa_public_key: ecdsaPublicKey,
+        ecdh_public_key: ecdhPublicKey,
+      }),
+    };
+  }
+
+  /** The bind requests for an open execution: no prompt and no registered identity. The
+   * session's ECDSA key is the identity and signs the bind; the coordinator binds it to a free
+   * client slot (or `clientSlot`), and each party binds the same session. */
+  async _openBindRequests(executionIdBytes) {
+    const material = await this.identity.getOpenBindMaterial(this.executionId);
+    const signature = toBytesArray(
+      await this.identity.signOpenBind(this.executionId, executionIdBytes),
+    );
+    const params = {
+      execution_id: executionIdBytes,
+      ecdsa_public_key: toBytesArray(material.ecdsaPublicKey),
+      ecdh_public_key: toBytesArray(material.ecdhPublicKey),
+      signature,
+    };
+    return {
+      material,
+      bindMethod: "browser_bind_open_identity",
+      coordinatorParams: { ...params, client_slot: this.clientSlot ?? null },
+      partyParams: () => params,
+    };
   }
 
   /** Signs and sends one `browser_*` RPC call to the given connection (`this.coordinator`

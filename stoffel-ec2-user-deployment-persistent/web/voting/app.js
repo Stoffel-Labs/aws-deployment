@@ -25,6 +25,11 @@ let client;
 let executionId;
 let voterSlot;
 let inputIndex;
+// ?admission=open: the operator page started an open election (../voting-open/start.html).
+// No passkey is involved: this tab's own session key is the voter's identity, and the
+// coordinator gives it whichever seat is free (or ?slot=N, if that one is).
+let admission = "pre-registered";
+let requestedSlot;
 
 function localEndpoint(port) {
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -99,10 +104,12 @@ async function unlockIdentity() {
     // exposure bound - see the design plan's persistence-mode tradeoff. A future project
     // wanting the narrower guarantee would omit this (memory-only is the library default).
     persistence: "indexeddb",
+    admission,
+    clientSlot: requestedSlot,
   });
   await client.connect({ onWaiting: () => setNetwork("Waiting for MPC services") });
 
-  setNetwork("Unlock with your device");
+  setNetwork(admission === "open" ? "Taking a free seat" : "Unlock with your device");
   await client.bind();
 
   const status = await client.executionStatus();
@@ -130,7 +137,22 @@ async function unlockIdentity() {
 }
 
 async function boot() {
-  executionId = new URLSearchParams(window.location.search).get("execution") || DEFAULT_EXECUTION;
+  const params = new URLSearchParams(window.location.search);
+  executionId = params.get("execution") || DEFAULT_EXECUTION;
+  if (params.get("admission") === "open") {
+    admission = "open";
+    const slot = params.get("slot");
+    if (slot !== null) {
+      if (!/^[0-9]+$/.test(slot)) throw new Error("?slot must be a seat number");
+      requestedSlot = Number(slot);
+    }
+    document.querySelector(".identity-import strong").textContent = "Join the election";
+    document.querySelector(".identity-import small").textContent =
+      "Open election: no passkey or registration. This tab creates its own key, which takes the next free seat - keep the tab (or this browser's site data) to keep your seat.";
+    unlockButton.textContent = "Join the election";
+    setNetwork("Ready to join");
+    return;
+  }
   setNetwork("Ready to unlock");
 }
 

@@ -102,14 +102,21 @@ def _admit(execution):
     entry = execution.get("entry", "main")
     clients = execution.get("clients", [])
 
+    admission = {
+        "execution_id": execution_id,
+        "program_id": program_id,
+        "entry": entry,
+        "clients": clients,
+    }
+    # Only an open admission carries the field: StoffelVM omits it for pre-registered ones,
+    # and their payload stays byte for byte what it was.
+    if execution.get("admission") == "open":
+        admission["admission"] = "open"
+        admission["clients"] = []
+
     payload = {
         "operation": "prepare",
-        "admission": {
-            "execution_id": execution_id,
-            "program_id": program_id,
-            "entry": entry,
-            "clients": clients,
-        },
+        "admission": admission,
     }
     payload_json = json.dumps(payload, separators=(",", ":"))
 

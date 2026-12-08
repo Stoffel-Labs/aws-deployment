@@ -16,10 +16,16 @@
 # Requires ../StoffelVM/target/release/stoffel-run (cargo build --release in ../StoffelVM/)
 # and ../programs/voting.stflb matching what's staged (./build-programs).
 #
-# Usage: ./vote-native <execution-id> <1|0> [--client <name>] [--seat <n>]
+# Open elections (web/voting-open/start.html) name no voters: with --open, this voter needs no
+# identity from ../ids - stoffel-run generates a fresh one - and takes whichever seat is free
+# (or --seat, if that one is), first come, first served, like the browser voters.
+#
+# Usage: ./vote-native <execution-id> <1|0> [--client <name>] [--seat <n>] [--open]
 #   --client  identity in ../ids/pub/clients/<name>.crt + ../ids/priv/clients/<name>.der
 #             (default: client0); must be the one the operator page admitted
-#   --seat    the voter's seat (default: 2, the native seat on the operator page)
+#   --seat    the voter's seat (default: 2, the native seat on the operator page; with
+#             --open, default: any free seat)
+#   --open    join an open election with a freshly generated identity (no --client)
 set -e
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -27,7 +33,7 @@ DEFAULT_WEB_URL=$(sed -n 's/^DEFAULT_WEB_URL="\(.*\)"$/\1/p' "$DIR/run-program")
 WEB_URL="${WEB_URL:-$DEFAULT_WEB_URL}"
 
 usage() {
-    echo "Usage: $0 <execution-id> <1|0> [--client <name>] [--seat <n>]" >&2
+    echo "Usage: $0 <execution-id> <1|0> [--client <name>] [--seat <n>] [--open]" >&2
     exit 1
 }
 
@@ -35,15 +41,26 @@ usage() {
 EXECUTION_ID="$1"
 VOTE="$2"
 shift 2
-CLIENT="client0"
-SEAT=2
+CLIENT=""
+SEAT=""
+OPEN=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --client) CLIENT="$2"; shift 2 ;;
         --seat) SEAT="$2"; shift 2 ;;
+        --open) OPEN=1; shift ;;
         *) echo "Unknown option: $1" >&2; usage ;;
     esac
 done
+if [ "$OPEN" = 1 ]; then
+    if [ -n "$CLIENT" ]; then
+        echo "ERROR: --open uses a freshly generated identity; drop --client" >&2
+        exit 1
+    fi
+else
+    CLIENT="${CLIENT:-client0}"
+    SEAT="${SEAT:-2}"
+fi
 
 if ! echo "$EXECUTION_ID" | grep -qE '^[0-9a-f]{64}$'; then
     echo "ERROR: the execution ID must be 64 lowercase hex characters" >&2
@@ -53,15 +70,21 @@ case "$VOTE" in
     0|1) ;;
     *) echo "ERROR: the vote must be 1 (yes) or 0 (no)" >&2; exit 1 ;;
 esac
-case "$SEAT" in
-    ''|*[!0-9]*) echo "ERROR: --seat must be a number" >&2; exit 1 ;;
-esac
+if [ -n "$SEAT" ] || [ "$OPEN" = 0 ]; then
+    case "$SEAT" in
+        ''|*[!0-9]*) echo "ERROR: --seat must be a number" >&2; exit 1 ;;
+    esac
+fi
 
 BINARY="$DIR/../StoffelVM/target/release/stoffel-run"
 PROGRAM_PATH="$DIR/../programs/voting.stflb"
-CERT="$DIR/../ids/pub/clients/$CLIENT.crt"
-KEY="$DIR/../ids/priv/clients/$CLIENT.der"
-for FILE in "$BINARY" "$PROGRAM_PATH" "$CERT" "$KEY"; do
+REQUIRED="$BINARY $PROGRAM_PATH"
+if [ "$OPEN" = 0 ]; then
+    CERT="$DIR/../ids/pub/clients/$CLIENT.crt"
+    KEY="$DIR/../ids/priv/clients/$CLIENT.der"
+    REQUIRED="$REQUIRED $CERT $KEY"
+fi
+for FILE in $REQUIRED; do
     if [ ! -f "$FILE" ]; then
         echo "ERROR: $FILE not found" >&2
         exit 1
@@ -95,11 +118,24 @@ N_PARTIES=$(echo "$ENDPOINTS" | sed -n 2p)
 SERVERS=$(echo "$ENDPOINTS" | sed -n 3p)
 THRESHOLD="${THRESHOLD:-1}"
 
+# How this voter is admitted: a registered identity on a fixed seat, or (--open) a fresh
+# identity that binds a free seat - --client-slot only when a seat was asked for.
+if [ "$OPEN" = 1 ]; then
+    set -- --open
+    [ -n "$SEAT" ] && set -- "$@" --client-slot "$SEAT"
+    WHO="a fresh identity (seat ${SEAT:-any free})"
+    LOG_NAME="native-open-$$"
+else
+    set -- --cert "$CERT" --key "$KEY" --client-index "$SEAT"
+    WHO="$CLIENT (seat $SEAT)"
+    LOG_NAME="native-$CLIENT"
+fi
+
 LOG_DIR="$DIR/client-logs/$EXECUTION_ID"
-LOG="$LOG_DIR/native-$CLIENT.log"
+LOG="$LOG_DIR/$LOG_NAME.log"
 mkdir -p "$LOG_DIR"
 
-echo "Voting as $CLIENT (seat $SEAT) in execution $EXECUTION_ID - log: $LOG"
+echo "Voting as $WHO in execution $EXECUTION_ID - log: $LOG"
 echo "Waiting for the other voters and the tally..."
 RUST_BACKTRACE=1 "$BINARY" \
     --client \
@@ -110,11 +146,9 @@ RUST_BACKTRACE=1 "$BINARY" \
     --off-chain-coord "$COORD_IP:31415" \
     --allow-self-signed-cohort \
     --execution-id "$EXECUTION_ID" \
-    --cert "$CERT" \
-    --key "$KEY" \
+    "$@" \
     --timestamp 0 \
     --inputs "$VOTE" \
-    --client-index "$SEAT" \
     --outputs 1 \
     > "$LOG" 2>&1 || {
     echo "ERROR: the native client failed; last lines of $LOG:" >&2

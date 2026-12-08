@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#e8f1ec" />
+    <title>Start an open election · Stoffel</title>
+    <link rel="stylesheet" href="../voting/styles.css" />
+    <style>
+      /* .text-field sets display: grid, which would otherwise override [hidden]. */
+      .text-field[hidden] { display: none; }
+    </style>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="masthead">
+        <a class="wordmark" href="../index.html" aria-label="Stoffel browser examples">
+          <span class="wordmark-mark" aria-hidden="true">S/5</span>
+          <span>Stoffel private voting</span>
+        </a>
+        <div class="network-state" aria-live="polite">
+          <span class="state-dot" id="state-dot"></span>
+          <span id="network-state">Enter deployment details</span>
+        </div>
+      </header>
+
+      <section class="hero" aria-labelledby="page-title">
+        <div class="hero-copy">
+          <p class="eyebrow">Operator only · no registered voters · any mix of browsers and native clients</p>
+          <h1 id="page-title">Start an open election.</h1>
+          <p class="lede">
+            The same three-voter private tally as the
+            <a href="../voting-flex/start.html">flexible voting example</a>, but nobody is
+            registered in advance. The first three voters to join take the three seats, each
+            either in a browser (no passkey - the tab creates its own key) or with the native
+            <code>stoffel-run</code> client (with a freshly generated identity), in any mix.
+            The tally runs once all three seats are taken. This page never sees any vote - it
+            only calls the deployment's <code>POST /executions</code> API.
+          </p>
+        </div>
+      </section>
+
+      <section class="workbench">
+        <form class="ballot" id="start-form">
+          <div class="ballot-head">
+            <span>Deployment</span>
+            <span class="range-note">operator credentials</span>
+          </div>
+          <label class="text-field">
+            <span>API URL</span>
+            <input id="api-url" type="url" placeholder="https://xxxx.execute-api.region.amazonaws.com/prod" required />
+          </label>
+          <label class="text-field">
+            <span>API key</span>
+            <input id="api-key" type="password" autocomplete="off" placeholder="from ./get-api-key" required />
+          </label>
+
+          <button class="compute" id="start-button" type="submit">
+            <span>Start open election</span>
+            <span aria-hidden="true">→</span>
+          </button>
+          <p class="form-note">
+            Uses the same <code>voting</code> program as the other voting examples
+            (<code>./upload-program voting</code>): three seats, one secret yes/no each. No
+            passkeys, no <code>ids/</code> identities and no <code>./materialize-registered-clients</code>
+            are needed - but anyone with the link (or with access to the coordinator) can take
+            a seat, so share it only with your voters. Browser voters still need the mesh's
+            browser TLS (<code>./upload-browser-tls-cert</code>).
+          </p>
+        </form>
+
+        <aside class="result-panel" id="result-panel" hidden>
+          <div class="result-label">Execution</div>
+          <div class="result-proof">
+            <label class="text-field text-field-tight">
+              <span>Execution ID</span>
+              <input id="result-execution-id" type="text" readonly />
+            </label>
+            <button class="compute copy-link" id="copy-execution-id" type="button">
+              <span>Copy</span>
+            </button>
+            <label class="text-field text-field-tight">
+              <span>Browser voters open this link - each tab takes the next free seat</span>
+              <input id="vote-link" type="text" readonly />
+            </label>
+            <button class="compute copy-link" id="copy-link" type="button">
+              <span>Copy</span>
+            </button>
+            <label class="text-field text-field-tight">
+              <span>Native voters run this in stoffel-ec2-user-deployment-persistent (1 = yes, 0 = no)</span>
+              <input id="native-command" type="text" readonly />
+            </label>
+            <button class="compute copy-link" id="copy-command" type="button">
+              <span>Copy</span>
+            </button>
+            <p class="form-note" id="seats-note">
+              3 seats, first come, first served. The election waits until all 3 are taken.
+            </p>
+            <div class="qr-code-wrap">
+              <span class="qr-code-label">Or scan to open the browser link</span>
+              <div class="qr-code" id="vote-qr-code" aria-label="QR code for the vote link"></div>
+            </div>
+          </div>
+        </aside>
+
+        <p class="form-note" id="cancelled-note" hidden>
+          That election was cancelled. Start a new one whenever you're ready.
+        </p>
+      </section>
+
+      <p class="form-note" id="result-error" role="alert" hidden></p>
+    </main>
+
+    <script src="../shared/qrcode.js"></script>
+    <script type="module" src="./start.js"></script>
+  </body>
+</html>

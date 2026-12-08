@@ -156,6 +156,7 @@ The stack also hosts two browser/WASM examples on its CloudFront site
 | voting     | `/voting/start.html`      | 3       | `src/voting`       |
 | voting (mixed) | `/voting-mixed/start.html` | 2 browsers + 1 native | `src/voting` |
 | voting (flexible) | `/voting-flex/start.html` | 3, each browser or native | `src/voting` |
+| voting (open) | `/voting-open/start.html` | 3 unregistered, each browser or native | `src/voting` |
 | calculator | `/calculator/start.html`  | 2       | `src/calculator`   |
 
 `web/` has one directory per example plus `web/shared/` for what they have in
@@ -219,3 +220,28 @@ seat, e.g.:
 
 Loading registered voters is only needed when at least one seat is a browser seat;
 an all-native election needs neither passkeys nor browser TLS.
+
+### Open voting: no registered voters
+
+`/voting-open/start.html` starts the same three-seat election with open admission
+(`POST /executions` with `"admission": "open"` and no `clients`). Nobody is
+registered in advance, and the operator picks neither identities nor a kind per
+seat: each seat goes to whichever voter joins first, in a browser or with the
+native client, in any mix. The parties wait until all three seats are taken.
+
+- **Browser voters** open the page's link (`../voting/index.html?…&admission=open`).
+  There is no passkey prompt: the tab generates its own key, which becomes the
+  voter's identity and takes the next free seat. The key is kept in the browser's
+  site data, so a reload keeps the seat. `&slot=<n>` asks for a particular seat.
+- **Native voters** run `./vote-native` with `--open`. `stoffel-run` generates a
+  fresh identity and takes the next free seat, or `--seat <n>`:
+
+  ```sh
+  ./vote-native <execution-id> 1 --open
+  ```
+
+Open admission authenticates nobody: anyone who has the link, or can reach the
+coordinator, can take a seat. Share the link only with your voters. Browser voters
+still need the mesh's browser TLS (`./upload-browser-tls-cert`). This needs a
+StoffelVM and coordinator build with open admission (Stoffel-Labs/stoffel#108 and
+Stoffel-Labs/stoffel-mpc-coordinator#29).

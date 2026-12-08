@@ -256,6 +256,78 @@ export class WebauthnSession {
     return navigator.locks ? navigator.locks.request(sessionId, load) : load();
   }
 
+  /**
+   * Open admission's counterpart of `getBindMaterial`: ensures the session's non-extractable
+   * ECDSA + ECDH key pair exists for `sessionId`, with no WebAuthn prompt. An open execution
+   * names no identities, so there is no passkey to resolve: the ECDSA public key itself is this
+   * client's identity (see the coordinator's `browser_bind_open_identity`). Persists exactly
+   * like `getBindMaterial` (memory or IndexedDB), so a reload keeps the same identity and thus
+   * the same seat. Returns `{ecdsaPublicKey, ecdhPublicKey}`.
+   */
+  async getOpenBindMaterial(sessionId) {
+    const cacheKey = `open:${sessionId}`;
+    if (this._bindMaterial.has(cacheKey)) {
+      return this._bindMaterial.get(cacheKey);
+    }
+    const load = async () => {
+      const existing = await this.store.get(sessionId);
+      if (existing && existing.ecdsaKey && existing.ecdhKey) {
+        return { ecdsaPublicKey: existing.ecdsaPublicKey, ecdhPublicKey: existing.ecdhPublicKey };
+      }
+      const [ecdsaKeyPair, ecdhKeyPair] = await Promise.all([
+        generateEcdsaKeyPair(),
+        generateEcdhKeyPair(),
+      ]);
+      const ecdsaPublicKey = await exportRawPublicKey(ecdsaKeyPair.publicKey);
+      const ecdhPublicKey = await exportRawPublicKey(ecdhKeyPair.publicKey);
+      await this.store.set(sessionId, {
+        ecdsaKey: ecdsaKeyPair.privateKey,
+        ecdhKey: ecdhKeyPair.privateKey,
+        ecdsaPublicKey,
+        ecdhPublicKey,
+        bindings: (existing && existing.bindings) || {},
+      });
+      return { ecdsaPublicKey, ecdhPublicKey };
+    };
+    // Same cross-tab lock as `_loadOrCreateBindMaterial`: two tabs must not generate two
+    // identities for one execution.
+    const promise = navigator.locks ? navigator.locks.request(sessionId, load) : load();
+    this._bindMaterial.set(cacheKey, promise);
+    try {
+      return await promise;
+    } catch (error) {
+      this._bindMaterial.delete(cacheKey);
+      throw error;
+    }
+  }
+
+  /** Signs the open-admission bind challenge for `executionIdBytes` (32 bytes) with this
+   * session's ECDSA key: SHA-256 of a fixed domain tag, the execution id and both session
+   * public keys - must match the coordinator's `open_bind_challenge` byte for byte. Returns raw
+   * `r || s`, the form `browser_bind_open_identity` takes. */
+  async signOpenBind(sessionId, executionIdBytes) {
+    const record = await this.store.get(sessionId);
+    if (!record) throw new Error(`signOpenBind called before getOpenBindMaterial for ${sessionId}`);
+    const domain = new TextEncoder().encode("stoffel-browser-open-bind-v1");
+    const challenge = new Uint8Array(
+      await crypto.subtle.digest(
+        "SHA-256",
+        concatBytes(
+          domain,
+          new Uint8Array(executionIdBytes),
+          record.ecdsaPublicKey,
+          record.ecdhPublicKey,
+        ),
+      ),
+    );
+    const signature = await crypto.subtle.sign(
+      { name: "ECDSA", hash: "SHA-256" },
+      record.ecdsaKey,
+      challenge,
+    );
+    return new Uint8Array(signature);
+  }
+
   /** One `navigator.credentials.get()` prompt - discoverable (no `allowCredentials` hint),
    * so the platform's own picker shows if more than one registered identity is present.
    * Returns `{assertion, credentialId}` - `credentialId` is `credential.rawId`, the same

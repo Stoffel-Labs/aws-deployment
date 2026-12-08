@@ -58,8 +58,20 @@ def handler(event, context):
 
     entry = body.get("entry", "main")
 
+    # "open": no client is named up front. The parties register the program's client slots
+    # with the coordinator, and native and browser clients take free slots first come, first
+    # served (StoffelVM's StandingAdmissionModeV1::Open). "pre-registered" (the default) names
+    # every client's certificate in `clients`, as before.
+    admission = body.get("admission", "pre-registered")
+    if admission not in ("pre-registered", "open"):
+        return _response(400, {"error": 'admission must be "pre-registered" or "open"'})
+
     clients = body.get("clients")
-    if clients is None:
+    if admission == "open":
+        if clients or body.get("n_clients"):
+            return _response(400, {"error": "an open admission names no clients - drop clients and n_clients"})
+        clients = []
+    elif clients is None:
         try:
             n_clients = int(body.get("n_clients", 0) or 0)
         except (TypeError, ValueError):
@@ -86,6 +98,7 @@ def handler(event, context):
         "program_id": program_id,
         "program_name": program_name,
         "entry": entry,
+        "admission": admission,
         "clients": clients,
         "created_at": now,
         "updated_at": now,
@@ -100,6 +113,7 @@ def handler(event, context):
                 "execution_id": execution_id,
                 "program_id": program_id,
                 "entry": entry,
+                "admission": admission,
                 "clients": clients,
             }
         }).encode(),
