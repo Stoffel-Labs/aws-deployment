@@ -11,7 +11,7 @@
 # Usage: API_KEY=... ./get-results <job_id> [output-csv]
 set -e
 
-DEFAULT_API_URL="https://0wcij9fhh5.execute-api.eu-north-1.amazonaws.com/prod"
+DEFAULT_API_URL="https://ucqjuheb5b.execute-api.eu-north-1.amazonaws.com/prod"
 
 usage() {
     echo "Usage: API_KEY=... $0 <job_id> [output-csv]" >&2

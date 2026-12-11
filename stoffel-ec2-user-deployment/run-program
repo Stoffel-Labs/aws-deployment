@@ -14,7 +14,7 @@
 #                      [--backend avss|honeybadger] [--curve <curve>] [--input-total <n>]
 set -e
 
-DEFAULT_API_URL="https://0wcij9fhh5.execute-api.eu-north-1.amazonaws.com/prod"
+DEFAULT_API_URL="https://ucqjuheb5b.execute-api.eu-north-1.amazonaws.com/prod"
 
 usage() {
     echo "Usage: $0 <program-filename> [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>] [--input-total <n>]" >&2
