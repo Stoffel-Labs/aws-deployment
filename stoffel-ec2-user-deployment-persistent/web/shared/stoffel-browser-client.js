@@ -109,6 +109,16 @@ function toBytesArray(bytes) {
   return Array.from(bytes);
 }
 
+/** Byte payloads on the coordinator's and nodes' wire (masked inputs, mask shares, output
+ * shares) are standard base64 strings - the coordinator's `WireBytes`. Masked inputs and mask
+ * shares pass through the WASM client in that form; output shares are decrypted here in JS. */
+function base64ToBytes(value) {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
 function hexToExecutionIdBytes(executionIdHex) {
   if (!/^[0-9a-fA-F]{64}$/.test(executionIdHex)) {
     throw new Error("execution id must be 64 hex characters");
@@ -468,27 +478,52 @@ export class StoffelBrowserClient {
    * can reach the non-extractable ECDH key); reconstruction/type-conversion is delegated
    * back to the WASM client's `reconstruct_outputs`, unaffected by any of this. */
   async getOutputs(outputTypes, { onWaiting } = {}) {
-    const encrypted = await poll(
-      "Waiting for outputs",
-      () => this._signedCall("coordinator", this.coordinator, "browser_output_shares", {}),
-      { onWaiting },
-    );
     const infoDomain = textEncoder.encode("StoffelOutputShareEncryption");
     const executionIdBytes = new Uint8Array(hexToExecutionIdBytes(this.executionId));
     const info = new Uint8Array(infoDomain.length + executionIdBytes.length);
     info.set(infoDomain, 0);
     info.set(executionIdBytes, infoDomain.length);
 
-    const plaintexts = await Promise.all(
-      encrypted.map(([encappedKey, ciphertext]) =>
-        this.identity.decryptShare(
-          this.executionId,
-          { encapped_key: new Uint8Array(encappedKey), ciphertext: new Uint8Array(ciphertext) },
-          info,
-        ),
-      ),
+    // The coordinator answers with one slot per party, in party order, once enough parties
+    // have sent their shares; a party that has not sent yet leaves its slot empty. A slot that
+    // is empty or does not decrypt (a faulty party) becomes an empty plaintext, which
+    // reconstruct_outputs skips by position. If what arrived so far does not reconstruct, the
+    // coordinator keeps every share, so this asks again until later shares make it work.
+    let attempts = 0;
+    return poll(
+      "Waiting for outputs",
+      async () => {
+        const encrypted = await this._signedCall(
+          "coordinator",
+          this.coordinator,
+          "browser_output_shares",
+          {},
+        );
+        if (!encrypted) return null;
+        const plaintexts = await Promise.all(
+          encrypted.map(async ([encappedKey, ciphertext]) => {
+            if (!encappedKey || !ciphertext) return new Uint8Array();
+            try {
+              return await this.identity.decryptShare(
+                this.executionId,
+                { encapped_key: base64ToBytes(encappedKey), ciphertext: base64ToBytes(ciphertext) },
+                info,
+              );
+            } catch (_error) {
+              return new Uint8Array();
+            }
+          }),
+        );
+        try {
+          return this.wasmExecution.reconstruct_outputs(outputTypes, plaintexts);
+        } catch (error) {
+          attempts += 1;
+          if (attempts === 1) console.warn("Output reconstruction failed, waiting for more shares", error);
+          return null;
+        }
+      },
+      { onWaiting },
     );
-    return this.wasmExecution.reconstruct_outputs(outputTypes, plaintexts);
   }
 }
 
