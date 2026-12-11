@@ -116,6 +116,7 @@ set -- \
     --n-parties "$NUM_PARTIES" \
     --threshold "$THRESHOLD" \
     --off-chain-coord "${COORD_PUBLIC_IP}:31415" \
+    --allow-self-signed-cohort \
     --execution-id "$EXECUTION_ID" \
     --cert "${IDS_DIR}/pub/clients/client${CLIENT_ID}.crt" \
     --key "${IDS_DIR}/priv/clients/client${CLIENT_ID}.der" \

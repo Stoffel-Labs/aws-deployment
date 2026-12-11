@@ -39,15 +39,14 @@
 # round transition, not for N client processes to spin up from cold.
 #
 # Usage is otherwise identical to run-with-clients -- see its header for the
-# full option reference (client-index/input-slot layout, --fargate, etc).
+# full option reference (client-index/input-slot layout, etc).
 #
-# Usage: ./run-with-clients-first <program.stflb> <N> [--client-input-count <n>] [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>] [--fargate]
+# Usage: ./run-with-clients-first <program.stflb> <N> [--client-input-count <n>] [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>]
 #   e.g. ./run-with-clients-first client_mul.stflb 4 --client-input-count 3 --num-parties 4 --threshold 1
-#   e.g. ./run-with-clients-first client_mul.stflb 4 --fargate
 
 set -e
 
-usage() { echo "Usage: $0 <program.stflb> <N> [--client-input-count <n>] [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>] [--fargate]" >&2; exit 1; }
+usage() { echo "Usage: $0 <program.stflb> <N> [--client-input-count <n>] [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>]" >&2; exit 1; }
 
 PROGRAM="${1:?$(usage)}"; shift
 N="${1:?$(usage)}"; shift
@@ -55,7 +54,6 @@ N="${1:?$(usage)}"; shift
 CLIENT_INPUT_COUNT=1
 NUM_PARTIES=4
 THRESHOLD=1
-FARGATE=0
 REST_COUNT=$#
 i=0
 while [ "$i" -lt "$REST_COUNT" ]; do
@@ -63,52 +61,17 @@ while [ "$i" -lt "$REST_COUNT" ]; do
         --client-input-count) CLIENT_INPUT_COUNT="$2"; shift 2; i=$((i + 2)) ;;
         --num-parties) NUM_PARTIES="$2"; set -- "$@" "$1" "$2"; shift 2; i=$((i + 2)) ;;
         --threshold) THRESHOLD="$2"; set -- "$@" "$1" "$2"; shift 2; i=$((i + 2)) ;;
-        --fargate) FARGATE=1; shift; i=$((i + 1)) ;;
         *) set -- "$@" "$1"; shift; i=$((i + 1)) ;;
     esac
 done
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
-if [ "$FARGATE" -eq 1 ]; then
-    RUN_CLIENT="$DIR/run-client-fargate"
-else
-    RUN_CLIENT="$DIR/run-client"
-fi
+RUN_CLIENT="$DIR/run-client"
 
 echo "=== Phase 1/3: starting coordinator only ==="
 "$DIR/run-nodes" "$PROGRAM" --n-input-clients "$N" --client-input-count "$CLIENT_INPUT_COUNT" --coord-only "$@"
 
-if [ "$FARGATE" -eq 1 ]; then
-    # Resolve StoffelClientStack's outputs once here and export them for
-    # every backgrounded run-client-fargate below to inherit, instead of
-    # each of the N clients re-resolving them itself: N concurrent
-    # DescribeStacks bursts (5 calls per client) throttles fast once N
-    # gets into the dozens. Same as run-with-clients.
-    . "$DIR/regions"
-
-    get_output() {
-        aws cloudformation describe-stacks --stack-name "$1" --region "$2" \
-            --query "Stacks[0].Outputs[?OutputKey=='$3'].OutputValue" \
-            --output text
-    }
-
-    CLIENT_STACK="StoffelClientStack"
-    echo "Resolving $CLIENT_STACK outputs once for all $N clients..."
-    STOFFEL_CLIENT_CLUSTER=$(get_output "$CLIENT_STACK" "$COORD_REGION" ClusterName)
-    STOFFEL_CLIENT_TASKDEF=$(get_output "$CLIENT_STACK" "$COORD_REGION" ClientTaskDef)
-    STOFFEL_CLIENT_SG=$(get_output "$CLIENT_STACK" "$COORD_REGION" SecurityGroupId)
-    STOFFEL_CLIENT_SUBNETS=$(get_output "$CLIENT_STACK" "$COORD_REGION" SubnetIds)
-    STOFFEL_CLIENT_LOG_GROUP=$(get_output "$CLIENT_STACK" "$COORD_REGION" LogGroupName)
-
-    if [ -z "$STOFFEL_CLIENT_CLUSTER" ] || [ "$STOFFEL_CLIENT_CLUSTER" = "None" ]; then
-        echo "ERROR: could not resolve $CLIENT_STACK outputs in $COORD_REGION — has it been deployed?" >&2
-        echo "  Deploy it with: cdk deploy StoffelClientStack (or cdk deploy \"Stoffel*\")" >&2
-        exit 1
-    fi
-
-    export STOFFEL_CLIENT_CLUSTER STOFFEL_CLIENT_TASKDEF STOFFEL_CLIENT_SG STOFFEL_CLIENT_SUBNETS STOFFEL_CLIENT_LOG_GROUP
-fi
 
 # RUN_TS comes from run-env.sh, written by the --coord-only run-nodes call
 # above, so this run's client-logs/<RUN_TS>/ shares its timestamp with the
@@ -122,19 +85,13 @@ echo "Client logs: $CLIENT_LOG_DIR/client<i>.log"
 echo "=== Phase 2/3: starting $N clients (each connects now and waits on the coordinator for InputMaskReservation) ==="
 i=0
 while [ "$i" -lt "$N" ]; do
-    if [ "$FARGATE" -eq 1 ]; then
-        # Pass the (repeated value, count) pair rather than a pre-expanded
-        # comma-separated inputs string -- see run-with-clients for why.
-        CLIENT_ARGS="--input-value $i --input-count $CLIENT_INPUT_COUNT --client-index $((i * CLIENT_INPUT_COUNT))"
-    else
-        INPUTS=""
-        j=0
-        while [ "$j" -lt "$CLIENT_INPUT_COUNT" ]; do
-            INPUTS="${INPUTS:+$INPUTS,}$i"
-            j=$((j + 1))
-        done
-        CLIENT_ARGS="$INPUTS $((i * CLIENT_INPUT_COUNT))"
-    fi
+    INPUTS=""
+    j=0
+    while [ "$j" -lt "$CLIENT_INPUT_COUNT" ]; do
+        INPUTS="${INPUTS:+$INPUTS,}$i"
+        j=$((j + 1))
+    done
+    CLIENT_ARGS="$INPUTS $((i * CLIENT_INPUT_COUNT))"
     "$RUN_CLIENT" "$i" $CLIENT_ARGS --num-parties "$NUM_PARTIES" --threshold "$THRESHOLD" --outputs 0 \
         2>&1 | CLIENT_LOG_FILE="$CLIENT_LOG_DIR/client$i.log" perl -MTime::HiRes=gettimeofday -ne '
             BEGIN { open($fh, ">", $ENV{CLIENT_LOG_FILE}) or die $!; $fh->autoflush(1); }

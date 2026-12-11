@@ -114,12 +114,6 @@ Same `extra_hash=str(party_id)` trick as the Fargate deployment is used on
 the party image asset, so all 10 party stacks publish independently and
 `--concurrency` is safe.
 
-This also deploys `StoffelClientStack` — an optional ECS Fargate cluster +
-task definition for running clients as one-off Fargate tasks instead of
-locally (see "Running clients on Fargate instead of locally" below). It
-costs nothing while idle, so there's no reason to deploy it separately or
-skip it.
-
 `cdk deploy` provisions the EC2 instances and Elastic IPs but does **not**
 start any containers — instances just sit there running Docker, waiting for
 `run-nodes` to tell them what to do via SSM. It can take ~30-60s after an
@@ -146,6 +140,18 @@ instead of steps 2-3:
 ```sh
 ./run-with-clients client_mul.stflb 4 --client-input-count 3
 ```
+
+### Certificate trust
+
+The coordinator, the parties and `run-client` are addressed by IP address and
+use the self-signed identities from `../ids`, so they all run with
+`--allow-self-signed-cohort` (`run-nodes` sets it on `run-coord` and, via
+`STOFFEL_ALLOW_SELF_SIGNED_COHORT`, on every party): TLS encrypts every
+connection but does not authenticate the peer. Pinning a cohort CA root
+(`--cohort-ca-root`) requires addressing the coordinator and parties by the
+DNS names their certificates carry; stoffel-run accepts IP addresses only when
+self-signed certificates are allowed. See StoffelVM's README, "Cohort CA root
+and endpoint addressing".
 
 ## Profiling
 
@@ -183,110 +189,7 @@ with `--pid=host` a stripped binary or an unwind that loses the frame chain
 after one hop still prints addresses. Kernel stacks resolve via kallsyms
 regardless of either setting.
 
-## Running clients on Fargate instead of locally
-
-`run-client` always execs a `stoffel-run --client` binary on your own
-machine. `run-client-fargate` is a drop-in alternative with the same CLI
-that instead launches that same binary as a one-off ECS Fargate task —
-useful when a client needs its own isolated bandwidth/CPU (e.g. running
-many concurrent clients for a benchmark without them all competing for one
-laptop's uplink), or when you just don't want to keep a local binary built.
-
-```sh
-./run-client-fargate 0 "input_value"   # client 0, in a Fargate task
-./run-client-fargate 1 --outputs 2     # output-only client, in a Fargate task
-```
-
-It's provisioned by `StoffelClientStack` (`app.py`), deployed once in
-`COORD_REGION` alongside the coordinator/party stacks — already included in
-`cdk deploy "Stoffel*"`, no separate step needed. Unlike
-`StoffelCoordinatorStack`/`StoffelPartyStack`, it costs nothing while idle:
-it's just an ECS cluster + task definition (no EC2 instances, no NAT
-gateway), and Fargate is billed only for the ~1-2 minutes a client task
-actually runs.
-
-Both ways of running a client talk to the exact same deployed party/
-coordinator nodes — `run-nodes` doesn't need to know or care which one you
-use, and you can freely mix them (e.g. `run-client 0 ...` locally while
-`run-client-fargate 1 ...` runs client 1 in Fargate) since each client's
-`ids/` cert identifies it independently of how its process was launched.
-
-The client task pulls `ids/` from the same S3 bucket the party instances
-use (see `StoffelPartyStack`'s docstring) via an init container, since
-Fargate can't mount S3 directly and the StoffelVM runtime image doesn't
-bundle the AWS CLI — the same pattern `stoffel-fargate-cross-region-deployment`
-uses for its party tasks. `run-client-fargate` blocks until the task stops,
-then prints its CloudWatch logs and exits with the container's exit code,
-so it behaves like a local `run-client` call from the caller's point of
-view.
-
-## Standing mode: always-on nodes, ad-hoc executions
-
-Everything above is the *one-off* workflow: `run-nodes` replaces every
-node's container for each run (`docker rm -f` + `docker run -d`), baking in
-a single fixed program and execution ID. **Standing mode** is a different
-operating model, built on StoffelVM's `--standing-node` support: the
-coordinator and every party start once and stay running indefinitely, and
-individual *executions* of *any already-staged program* are admitted at
-runtime through a small control-plane protocol — no container restart per
-run.
-
-By default, **nothing here ever restarts a container**. Only
-`standing-deploy` does; run it once to bring the mesh up, and again only
-when you want it to pick up newly-uploaded programs, a rotated `ids/` tree,
-or a new image.
-
-```sh
-# 1. Bring up the persistent mesh (coordinator + every party), once.
-#    Re-run this any time you want the mesh itself to restart.
-./standing-deploy
-
-# 2. Stage a compiled program onto every party's disk, content-addressed.
-#    Never touches the running containers.
-./standing-upload-program client_mul.stflb
-
-# 3. Redeploy so the already-running nodes pick up the newly-staged program
-#    — each standing node loads its whole program catalog once at container
-#    startup and never rescans afterward, so this step is unavoidable.
-./standing-deploy
-
-# 4. Admit and start an execution of that program on the live mesh. Never
-#    touches the containers; can be run many times, for many programs,
-#    without ever repeating steps 1 or 3.
-./standing-run client_mul.stflb --n-clients 1
-
-# 5. Run a client exactly like the one-off workflow — standing-run writes
-#    the same client-env.sh run-nodes always has.
-./run-client 0 "input_value"
-```
-
-Cancel a still-preparing or running execution early with
-`./standing-cancel <execution-id>`.
-
-Key differences from the one-off workflow:
-
-- **Topology is fixed at `standing-deploy` time**, not chosen per run:
-  `--num-parties`/`--threshold` become baked into every node's
-  `--standing-node` invocation, recorded in `standing-env.sh`, and every
-  `standing-run` afterward is stuck with them until the next
-  `standing-deploy`.
-- **A program must be staged before it's runnable.** `standing-upload-program`
-  content-addresses the `.stflb` (the same digest `stoffel-run
-  --print-program-id` derives) and uploads it to a dedicated
-  `standing-programs/` S3 prefix; `standing-deploy` syncs that whole prefix
-  onto every party instance's `--program-dir` and restarts the containers so
-  they reload their catalog. There is no live reload — see
-  `StandingProgramCatalog::load` in StoffelVM.
-- **Many executions, many programs, one mesh.** `standing-run` can be called
-  repeatedly for different programs (or the same program with different
-  clients/inputs) without ever touching the containers — each call allocates
-  a fresh execution ID and admits it via a `prepare` control command, mirroring
-  `docker/standing-concurrency/acceptance.py` in the StoffelVM repo, just
-  delivered over SSM instead of a local filesystem mount (parties here live in
-  separate regions with no shared disk).
-- **Coordinator runs without `--one-off`** and stays up across every
-  execution, instead of registering exactly one execution and shutting
-  itself down.
+## Auth token
 
 If your deployment requires an auth token, pass it via CDK context at
 deploy time — same as the Fargate deployment. It's written into each
@@ -317,19 +220,14 @@ Runs `n_iterations` rounds and appends timing and memory metrics per node
 | `upload-program <file.stflb>` | Upload a compiled program to the shared S3 bucket |
 | `run-nodes <file.stflb>` | Resolve every node's address, then start the coordinator, party0, and parties 1-9 via SSM |
 | `run-client <id> [inputs] [--num-parties <n>] [--threshold <t>]` | Run a client locally against the deployed nodes |
-| `run-client-fargate <id> [inputs] [--num-parties <n>] [--threshold <t>]` | Same as `run-client`, but launched as a one-off ECS Fargate task instead of running locally (see "Running clients on Fargate instead of locally") |
 | `run-with-clients <file.stflb> <N> [--client-input-count <n>] [--num-parties <n>] [--threshold <t>]` | Start the cluster with `--input-total` set for `N` clients, then run all `N` clients |
 | `run-exp <file.stflb> [n]` | Run `n` benchmark iterations, write results to `results.csv` |
 | `ping-matrix` | Wait for the last run's containers to stop, then build a full-mesh RTT matrix from their ping output |
 | `get-aws-logs` | Show CloudWatch log group/stream info for the last run, across all regions involved |
 | `tail-logs <coord\|nodeN>...` | Tail CloudWatch logs for the coordinator and/or one or more parties, in parallel |
-| `cleanup-tasks` | Stop the running one-off container (if any) on every node's instance, across all 11 regions — does not touch standing-mode containers (different container name) |
+| `cleanup-tasks` | Stop the running one-off container (if any) on every node's instance, across all 11 regions |
 | `regions` | Loads `regions.conf` and provides the `party_region()` lookup helper, sourced by the other scripts |
-| `ssm-helpers` | Shared `get_output`/`send_ssm`/`wait_ssm`/`standing_pool_id` helpers, sourced by the standing-* scripts |
-| `standing-deploy [--num-parties <n>] [--threshold <t>]` | (Re)start the persistent standing coordinator + every party. The only standing-* script that ever restarts a container |
-| `standing-upload-program <file.stflb>` | Content-address a program and upload it for standing nodes to pick up on their next `standing-deploy` |
-| `standing-run <file.stflb\|program-id> [--n-clients <n>] [--entry <name>]` | Admit and start one execution on the already-running standing mesh; writes `client-env.sh` |
-| `standing-cancel <execution-id>` | Cancel a still-preparing or running standing execution |
+| `ssm-helpers` | Shared `get_output`/`send_ssm`/`wait_ssm` helpers, sourced by `kill-containers` |
 
 ## CDK context
 

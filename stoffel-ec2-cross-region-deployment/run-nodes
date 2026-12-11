@@ -470,7 +470,13 @@ run_coord_args = (
     f'--one-off 0000000000000000000000000000000000000000000000000000000000000002,{execution_id} '
     '--server-cert /app/ids/pub/coord.crt --server-key /app/ids/priv/coord.der '
     f'--n {num_parties} --t {threshold} --n-inputs {n_inputs or 0} --backend {backend} '
-    f'--initial-mpc-nodes {node_certs}'
+    f'--initial-mpc-nodes {node_certs} '
+    # The coordinator, parties and clients are addressed by IP address and use
+    # the self-signed identities from ../ids, so certificate pinning
+    # (--cohort-ca-root) is off: run-coord refuses a non-loopback --addr
+    # without one of the two, and an IP address is only accepted with
+    # --allow-self-signed-cohort.
+    '--allow-self-signed-cohort'
 )
 if expected_clients:
     run_coord_args += f' --output-clients {expected_clients}'
@@ -598,6 +604,15 @@ env = {
     # execution reached ProgramFinished, matching the coordinator's
     # --one-off flag above.
     'STOFFEL_ONE_OFF': 'true',
+    # Ordered party roster (party i's certificate at position i): one-off
+    # parties refuse to start without it, and the leader's bootnode admits
+    # only these parties. Same list as the coordinator's --initial-mpc-nodes.
+    'STOFFEL_PARTY_CERTIFICATES': ','.join(
+        f'/app/ids/pub/nodes/node{i}.crt' for i in range(int(num_parties))
+    ),
+    # IP-addressed with ../ids' self-signed identities: see run_coord_args in
+    # build_coord_script. entrypoint.sh turns this into --allow-self-signed-cohort.
+    'STOFFEL_ALLOW_SELF_SIGNED_COHORT': 'true',
 }
 if expected_clients:
     env['STOFFEL_EXPECTED_CLIENTS'] = expected_clients

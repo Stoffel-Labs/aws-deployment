@@ -1,12 +1,12 @@
 #!/bin/sh
-# Force-remove every docker container (any name — stoffel-run, stoffel-standing,
-# leftovers from old scripts, whatever) on the coordinator instance and every
-# deployed party instance. Useful when a stale container (e.g. a
-# --network host standing coordinator left running by standing-deploy) is
-# still holding a port and blocking a fresh one-off run-nodes/run-with-clients.
+# Force-remove every docker container (any name — stoffel-run, leftovers from
+# old scripts such as the removed standing-deploy's stoffel-standing, whatever)
+# on the coordinator instance and every deployed party instance. Useful when a
+# stale container (e.g. a --network host container that is still running) is
+# still holding a port and blocking a fresh run-nodes/run-with-clients.
 #
 # This touches every deployed party (probed from CloudFormation, same as
-# run-nodes/standing-deploy), not just --num-parties of the last run, since a
+# run-nodes), not just --num-parties of the last run, since a
 # stale container can be sitting on any instance regardless of how many
 # parties the last run actually used.
 #
@@ -45,7 +45,7 @@ if [ "$DO_COORD" -eq 1 ]; then
 fi
 
 # --- Determine how many party stacks are actually deployed (same probe as
-# run-nodes/standing-deploy: a contiguous prefix of PARTY_REGIONS). ---
+# run-nodes: a contiguous prefix of PARTY_REGIONS). ---
 if [ "$DO_PARTIES" -eq 1 ]; then
     DEPLOYED_PARTIES=0
     IDX=0
