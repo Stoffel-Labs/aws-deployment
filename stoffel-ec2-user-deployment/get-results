@@ -1,6 +1,6 @@
 #!/bin/sh
 # Fetch a job's logs via the API and aggregate its ping RTTs and
-# BENCH_PP_SECS/BENCH_EXEC_SECS benchmark lines (each node prints these
+# PP_SECS/EXEC_SECS benchmark lines (each node prints these
 # right before its container exits - see lambdas/start_job.py's ping_snippet
 # and entry scripts) into an RTT matrix + timing stats, written as CSV. This
 # is the job-API analog of ../stoffel-ec2-cross-region-deployment/get-results,
@@ -29,7 +29,7 @@ fi
 API_URL="${API_URL:-$DEFAULT_API_URL}"
 API_URL="${API_URL%/}"
 
-# Wait for the job to reach a terminal state first: ping/BENCH_* lines are
+# Wait for the job to reach a terminal state first: ping and PP_SECS/EXEC_SECS lines are
 # only printed right before each container exits, so fetching logs any
 # earlier would give an incomplete matrix/stats (see README: "get-logs ...
 # output is partial/incomplete until the job actually finishes").
@@ -103,22 +103,21 @@ def cell(i, j):
     rtt = rtts.get((entities[i], entities[j]))
     return f'{rtt:.3f}' if rtt is not None else ''
 
-# BENCH_PP_SECS/BENCH_EXEC_SECS are each printed once per node, right before
-# the container exits - same as the ping lines, so they're already in the
-# fetched log lines, no extra API calls needed. A node can log more than one
-# of either line; take the last one.
+# PP_SECS/EXEC_SECS are printed by each node - already in the fetched log
+# lines, no extra API calls needed. A node can log more than one of either
+# line; take the last one.
 pp_secs = {}
 exec_secs = {}
 for source, message in entries:
     if not re.fullmatch(r'node\d+', source):
         continue
-    m = re.search(r'BENCH_PP_SECS: (\S+)', message)
+    m = re.search(r'PP_SECS: (\S+)', message)
     if m:
         try:
             pp_secs[source] = float(m.group(1))
         except ValueError:
             pass
-    m = re.search(r'BENCH_EXEC_SECS: (\S+)', message)
+    m = re.search(r'EXEC_SECS: (\S+)', message)
     if m:
         try:
             exec_secs[source] = float(m.group(1))
@@ -161,9 +160,9 @@ print(f'Wrote {len(entities)}x{len(entities)} RTT matrix and {len(node_indices)}
 missing_pp = [f'node{i}' for i in node_indices if f'node{i}' not in pp_secs]
 missing_exec = [f'node{i}' for i in node_indices if f'node{i}' not in exec_secs]
 if missing_pp:
-    print(f'WARNING: no BENCH_PP_SECS found for: {\", \".join(missing_pp)}', file=sys.stderr)
+    print(f'WARNING: no PP_SECS found for: {\", \".join(missing_pp)}', file=sys.stderr)
 if missing_exec:
-    print(f'WARNING: no BENCH_EXEC_SECS found for: {\", \".join(missing_exec)}', file=sys.stderr)
+    print(f'WARNING: no EXEC_SECS found for: {\", \".join(missing_exec)}', file=sys.stderr)
 
 print('')
 print('RTT across nodes:')
@@ -172,15 +171,15 @@ if values:
 else:
     print('  no RTT values found')
 
-print('Preprocessing time (BENCH_PP_SECS) across nodes:')
+print('Preprocessing time (PP_SECS) across nodes:')
 if pp_values:
     print(f'  min: {min(pp_values):.3f}s  max: {max(pp_values):.3f}s  avg: {sum(pp_values) / len(pp_values):.3f}s  (n={len(pp_values)})')
 else:
-    print('  no BENCH_PP_SECS values found')
+    print('  no PP_SECS values found')
 
-print('Execution time (BENCH_EXEC_SECS) across nodes:')
+print('Execution time (EXEC_SECS) across nodes:')
 if exec_values:
     print(f'  min: {min(exec_values):.3f}s  max: {max(exec_values):.3f}s  avg: {sum(exec_values) / len(exec_values):.3f}s  (n={len(exec_values)})')
 else:
-    print('  no BENCH_EXEC_SECS values found')
+    print('  no EXEC_SECS values found')
 " "$OUT_CSV"

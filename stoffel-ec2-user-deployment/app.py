@@ -200,7 +200,7 @@ class StoffelEc2UserDeploymentStack(Stack):
 
         uploads_bucket = self._add_uploads_bucket()
 
-        coord_instance, coord_eip = self._add_coordinator(vpc, sg, log_group, coord_image, auth_token)
+        coord_instance, coord_eip = self._add_coordinator(vpc, sg, log_group, coord_image, auth_token, uploads_bucket)
         parties = [
             self._add_party(i, vpc, sg, log_group, party_image, auth_token, uploads_bucket)
             for i in range(num_parties)
@@ -315,6 +315,7 @@ class StoffelEc2UserDeploymentStack(Stack):
         log_group: logs.LogGroup,
         image: ecr_assets.DockerImageAsset | ExistingImage,
         auth_token: str,
+        uploads_bucket: s3.Bucket,
     ):
         instance = ec2.Instance(
             self, "CoordInstance",
@@ -330,6 +331,10 @@ class StoffelEc2UserDeploymentStack(Stack):
         )
         image.repository.grant_pull(instance.role)
         log_group.grant_write(instance.role)
+        # start_job.py fetches the coordinator's certificate/key and the
+        # party/client certificates it checks from the uploads bucket's ids/
+        # on every job - the coordinator image carries no identities.
+        uploads_bucket.grant_read(instance.role)
         self._base_user_data(instance, image, auth_token)
 
         eip = self._add_eip("Coord", instance)

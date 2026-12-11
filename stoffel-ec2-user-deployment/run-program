@@ -10,14 +10,21 @@
 # it to you out of band. API_URL defaults to this deployment's endpoint and
 # only needs to be set to point at a different one.
 #
+# Once the job's nodes are up, it also writes client-env.sh (endpoints,
+# execution ID, program) so ./run-client can be run right away.
+#
 # Usage: API_KEY=... ./run-program <program-filename> [--num-parties <n>] [--threshold <t>]
-#                      [--backend avss|honeybadger] [--curve <curve>] [--input-total <n>]
+#                      [--backend avss|honeybadger] [--curve <curve>]
+#                      [--n-input-clients <n>] [--client-input-count <n>] [--input-total <n>]
+#   --n-input-clients: number of input clients (client0..client<n-1>)
+#   --client-input-count: inputs per client, as the program's manifest declares (default 1)
+#   --input-total <n>: older form of --n-input-clients <n> with one input each
 set -e
 
 DEFAULT_API_URL="https://ucqjuheb5b.execute-api.eu-north-1.amazonaws.com/prod"
 
 usage() {
-    echo "Usage: $0 <program-filename> [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>] [--input-total <n>]" >&2
+    echo "Usage: $0 <program-filename> [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>] [--n-input-clients <n>] [--client-input-count <n>] [--input-total <n>]" >&2
     echo "  e.g.: $0 client_mul.stflb --num-parties 5 --threshold 1" >&2
     exit 1
 }
@@ -31,6 +38,8 @@ THRESHOLD="1"
 BACKEND="honeybadger"
 CURVE="bls12-381"
 N_INPUTS=""
+N_INPUT_CLIENTS=""
+CLIENT_INPUT_COUNT=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -39,6 +48,8 @@ while [ $# -gt 0 ]; do
         --backend)     BACKEND="$2"; shift 2 ;;
         --curve)       CURVE="$2"; shift 2 ;;
         --input-total) N_INPUTS="$2"; shift 2 ;;
+        --n-input-clients) N_INPUT_CLIENTS="$2"; shift 2 ;;
+        --client-input-count) CLIENT_INPUT_COUNT="$2"; shift 2 ;;
         *) echo "Unknown option: $1" >&2; usage ;;
     esac
 done
@@ -113,10 +124,12 @@ echo "  threshold:   $THRESHOLD"
 echo "  backend:     $BACKEND"
 echo "  curve:       $CURVE"
 [ -n "$N_INPUTS" ] && echo "  input total: $N_INPUTS"
+[ -n "$N_INPUT_CLIENTS" ] && echo "  input clients: $N_INPUT_CLIENTS"
+[ -n "$CLIENT_INPUT_COUNT" ] && echo "  inputs per client: $CLIENT_INPUT_COUNT"
 
 JOB_PAYLOAD=$(python3 -c "
 import json, sys
-program_key, num_parties, threshold, backend, curve, n_inputs = sys.argv[1:7]
+program_key, num_parties, threshold, backend, curve, n_inputs, n_input_clients, client_input_count = sys.argv[1:9]
 payload = {
     'program_key': program_key,
     'num_parties': int(num_parties),
@@ -126,21 +139,32 @@ payload = {
 }
 if n_inputs:
     payload['n_inputs'] = int(n_inputs)
+if n_input_clients:
+    payload['n_input_clients'] = int(n_input_clients)
+if client_input_count:
+    payload['client_input_count'] = int(client_input_count)
 print(json.dumps(payload))
-" "$PROGRAM_KEY" "$NUM_PARTIES" "$THRESHOLD" "$BACKEND" "$CURVE" "$N_INPUTS")
+" "$PROGRAM_KEY" "$NUM_PARTIES" "$THRESHOLD" "$BACKEND" "$CURVE" "$N_INPUTS" "$N_INPUT_CLIENTS" "$CLIENT_INPUT_COUNT")
 
 SUBMIT_RESPONSE=$(api_call POST /jobs "$JOB_PAYLOAD")
 JOB_ID=$(echo "$SUBMIT_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin)['job_id'])")
 echo "Job submitted: $JOB_ID"
 
 echo "Waiting for the job to start running..."
+# RUNNING is recorded before the nodes have started; the endpoints and the
+# execution ID follow once every container is up, so wait for those too.
 while :; do
     STATUS_RESPONSE=$(api_call GET "/jobs/$JOB_ID")
     STATUS=$(echo "$STATUS_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status', ''))")
+    HAS_ENDPOINTS=$(echo "$STATUS_RESPONSE" | python3 -c "import json,sys; d=json.load(sys.stdin); print('yes' if d.get('endpoints') and d.get('execution_id') else '')")
     case "$STATUS" in
         QUEUED)
             echo "Job $JOB_ID is still QUEUED..."
             sleep 5
+            ;;
+        RUNNING)
+            [ -n "$HAS_ENDPOINTS" ] && break
+            sleep 2
             ;;
         *) break ;;
     esac
@@ -156,7 +180,25 @@ if [ "$STATUS" = "FAILED" ]; then
 fi
 
 echo "Job $JOB_ID is $STATUS."
-echo "Run your own client against the endpoints above."
+
+if [ -n "$HAS_ENDPOINTS" ]; then
+    # Everything ./run-client needs for this job.
+    echo "$STATUS_RESPONSE" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+e = d['endpoints']
+program, num_parties, threshold = sys.argv[1:4]
+print('COORD_PUBLIC_IP=' + e['coordinator'].rsplit(':', 1)[0])
+for i in range(int(num_parties)):
+    print(f'PARTY{i}_PUBLIC_IP=' + e[f'party{i}'].rsplit(':', 1)[0])
+print(f'N_PARTIES={num_parties}')
+print(f'THRESHOLD={threshold}')
+print('EXECUTION_ID=' + d['execution_id'])
+print(f'PROGRAM={program}')
+print('JOB_ID=' + d['job_id'])
+" "$(cd "$(dirname "$PROGRAM")" && pwd)/$(basename "$PROGRAM")" "$NUM_PARTIES" "$THRESHOLD" > client-env.sh
+    echo "Wrote client-env.sh - run your clients now, e.g. ./run-client 0 \"<inputs>\"."
+fi
 echo "Check status with:        ./get-program-status $JOB_ID"
 echo "Wait until it finishes:   ./wait-for-program $JOB_ID"
 echo "Fetch logs once finished: ./get-logs $JOB_ID"

@@ -11,6 +11,7 @@ to run as a short Lambda instead of a long-lived task.
 """
 import os
 import time
+import uuid
 from datetime import datetime, timezone
 
 import boto3
@@ -36,6 +37,11 @@ PARTY_IMAGE_URI = os.environ["PARTY_IMAGE_URI"]
 DEPLOYED_PARTIES = len(PARTY_INSTANCE_IDS)
 
 PROGRAM_MOUNT = "/app/programs"
+
+# The coordinator registers the one-off execution under this program hash and
+# the job's execution ID (run-coord --one-off <hash>,<execution-id>), the same
+# placeholder hash ../stoffel-ec2-cross-region-deployment/run-nodes uses.
+ONE_OFF_PROGRAM_HASH = "0000000000000000000000000000000000000000000000000000000000000002"
 
 jobs_table = dynamodb.Table(JOBS_TABLE_NAME)
 
@@ -114,13 +120,46 @@ def ping_snippet(self_name, addr_book):
     return " ".join(parts)
 
 
-def build_coord_script(node_certs, num_parties, threshold, n_inputs, backend, stream, pings):
+def execution_id_for(job_id):
+    """A nonzero 64-hex-digit execution ID derived from the job ID (a UUID),
+    so a client can be given it alongside the endpoints. stoffel-run rejects
+    an all-zero ID."""
+    return "0" * 32 + uuid.UUID(job_id).hex
+
+
+def expected_client_certs(n_input_clients):
+    """The first n client certificates, in the container's /app/ids layout -
+    the same choice as ../stoffel-ec2-cross-region-deployment/run-nodes."""
+    return [f"/app/ids/pub/clients/client{i}.crt" for i in range(n_input_clients)]
+
+
+def fetch_ids_lines(private_files, num_parties, client_certs):
+    """Shell lines fetching only the identity files a node needs into
+    /home/ec2-user/ids: its own certificate/key, every party's certificate and
+    the expected clients' certificates. ids/ holds thousands of client key
+    pairs, so syncing the whole tree on every job would take minutes."""
+    files = list(private_files)
+    files += [f"pub/nodes/node{i}.crt" for i in range(num_parties)]
+    files += [c.removeprefix("/app/ids/") for c in client_certs]
+    lines = [
+        "rm -rf /home/ec2-user/ids",
+        "mkdir -p /home/ec2-user/ids/pub/nodes /home/ec2-user/ids/priv/nodes "
+        "/home/ec2-user/ids/pub/clients",
+    ]
+    lines += [
+        f"aws s3 cp --only-show-errors s3://{PROGRAM_S3_BUCKET}/ids/{f} /home/ec2-user/ids/{f}"
+        for f in files
+    ]
+    return lines
+
+
+def build_coord_script(node_certs, num_parties, threshold, n_inputs, client_certs, backend,
+                       execution_id, stream, pings):
     run_coord_args = (
         "--addr 0.0.0.0 "
-        "--hash 0000000000000000000000000000000000000000000000000000000000000000 "
+        f"--one-off {ONE_OFF_PROGRAM_HASH},{execution_id} "
         "--server-cert /app/ids/pub/coord.crt --server-key /app/ids/priv/coord.der "
-        f"--n {num_parties} --t {threshold} --n-inputs {n_inputs or 0} --backend {backend} "
-        "--output-clients /app/ids/pub/clients/client0.crt,/app/ids/pub/clients/client1.crt "
+        f"--n {num_parties} --t {threshold} --n-inputs {n_inputs} --backend {backend} "
         f"--initial-mpc-nodes {node_certs} "
         # The coordinator and parties are addressed by IP address and use the
         # self-signed identities from ../ids, and run-coord refuses a
@@ -128,19 +167,26 @@ def build_coord_script(node_certs, num_parties, threshold, n_inputs, backend, st
         # cohort CA root (--cohort-ca-root) would need DNS addressing.
         "--allow-self-signed-cohort"
     )
+    if client_certs:
+        run_coord_args += f" --output-clients {','.join(client_certs)}"
     entry = f'/app/run-coord {run_coord_args}; EXIT=$?; {pings} exit $EXIT'
     # No `docker login`/`docker pull` here on purpose: the image was already
     # pulled into every instance's local cache at boot (see
     # _base_user_data in app.py), and `docker run` against an already-cached
     # local tag needs neither - skipping both is what keeps this script's
-    # SSM round trip on the order of a second. The operator-facing
-    # run-nodes script does re-pull, since picking up a freshly redeployed
-    # image matters more there than shaving latency off it.
+    # SSM round trip short. The operator-facing run-nodes script does
+    # re-pull, since picking up a freshly redeployed image matters more
+    # there than shaving latency off it.
     return "\n".join([
         "set -e",
+        # The coordinator image carries no identities: fetch the coordinator's
+        # own certificate/key plus the party and client certificates it
+        # checks, and mount them at /app/ids.
+        *fetch_ids_lines(["pub/coord.crt", "priv/coord.der"], num_parties, client_certs),
         f"docker rm -f {CONTAINER_NAME} >/dev/null 2>&1 || true",
         f"docker run -d --name {CONTAINER_NAME} --network host --log-driver awslogs "
         f"--log-opt awslogs-region={REGION} --log-opt awslogs-group={LOG_GROUP_NAME} --log-opt awslogs-stream={stream} "
+        f"-v /home/ec2-user/ids:/app/ids:ro "
         f"--env-file /etc/stoffel-env "
         f"-e STOFFEL_N_PARTIES=\"{num_parties}\" "
         f"--entrypoint /bin/bash {COORD_IMAGE_URI} -c '{entry}'",
@@ -149,8 +195,8 @@ def build_coord_script(node_certs, num_parties, threshold, n_inputs, backend, st
 
 def build_party_script(
     party_id, bind_port, rpc_port, program_s3_key, program_basename, program_path,
-    n_inputs, backend, curve, num_parties, threshold, coord_addr, bootstrap_addr,
-    stream, pings,
+    client_certs, client_input_count, backend, curve, num_parties, threshold, coord_addr,
+    bootstrap_addr, execution_id, stream, pings,
 ):
     env = {
         "STOFFEL_N_PARTIES": str(num_parties),
@@ -169,13 +215,21 @@ def build_party_script(
         "STOFFEL_MPC_BACKEND": backend,
         "STOFFEL_MPC_CURVE": curve,
         "STOFFEL_COORD_ADDR": coord_addr,
+        # One fresh execution per job, registered by the coordinator's
+        # --one-off; the parties exit once it finishes.
+        "STOFFEL_EXECUTION_ID": execution_id,
+        "STOFFEL_ONE_OFF": "true",
+        "STOFFEL_PARTY_CERTIFICATES": ",".join(
+            f"/app/ids/pub/nodes/node{i}.crt" for i in range(num_parties)
+        ),
         # IP-addressed with ../ids' self-signed identities: see
         # build_coord_script. docker/entrypoint.sh turns this into
         # stoffel-run's --allow-self-signed-cohort.
         "STOFFEL_ALLOW_SELF_SIGNED_COHORT": "true",
     }
-    if n_inputs:
-        env["STOFFEL_CLIENT_INPUT_TOTAL"] = n_inputs
+    if client_certs:
+        env["STOFFEL_EXPECTED_CLIENTS"] = ",".join(client_certs)
+        env["STOFFEL_CLIENT_INPUT_COUNT"] = str(client_input_count)
     if bootstrap_addr:
         env["STOFFEL_BOOTSTRAP_ADDR"] = bootstrap_addr
     env_flags = " ".join(f'-e {k}="{v}"' for k, v in env.items())
@@ -193,20 +247,14 @@ def build_party_script(
         "set -e",
         "mkdir -p /home/ec2-user/programs",
         f"aws s3 cp --only-show-errors s3://{PROGRAM_S3_BUCKET}/{program_s3_key} /home/ec2-user/programs/{program_basename}",
-        # Identity cert/key are no longer baked into the party image (see
-        # ../StoffelVM/Dockerfile.benchmark-flexible) - fetch this party's
-        # own node cert/key fresh from S3 on every job start, same as the
-        # program above, then bind-mount the local ids/ tree into the
-        # container at /app/ids to match STOFFEL_CERT/STOFFEL_KEY below.
-        # Fetching per job (not once at instance boot) means a job started
-        # anytime after the operator's `aws s3 sync ids/ s3://<bucket>/ids/`
-        # (see app.py's IdsS3Uri output) always picks up current certs,
-        # regardless of when this instance itself booted.
-        "mkdir -p /home/ec2-user/ids/pub/nodes /home/ec2-user/ids/priv/nodes",
-        f"aws s3 cp --only-show-errors s3://{PROGRAM_S3_BUCKET}/ids/pub/nodes/node{party_id}.crt "
-        f"/home/ec2-user/ids/pub/nodes/node{party_id}.crt",
-        f"aws s3 cp --only-show-errors s3://{PROGRAM_S3_BUCKET}/ids/priv/nodes/node{party_id}.der "
-        f"/home/ec2-user/ids/priv/nodes/node{party_id}.der",
+        # Identity certs/keys are not baked into the party image: fetch them
+        # fresh on every job start (see fetch_ids_lines), so a job started
+        # any time after the operator's ./upload-ids picks up current certs,
+        # then bind-mount them at /app/ids.
+        *fetch_ids_lines(
+            [f"pub/nodes/node{party_id}.crt", f"priv/nodes/node{party_id}.der"],
+            num_parties, client_certs,
+        ),
         f"docker rm -f {CONTAINER_NAME} >/dev/null 2>&1 || true",
         f"docker run -d --name {CONTAINER_NAME} --network host --log-driver awslogs "
         f"--log-opt awslogs-region={REGION} --log-opt awslogs-group={LOG_GROUP_NAME} --log-opt awslogs-stream={stream} "
@@ -224,7 +272,14 @@ def handler(event, context):
     threshold = int(job.get("threshold", 1))
     backend = job.get("backend", "honeybadger")
     curve = job.get("curve", "bls12-381")
-    n_inputs = job.get("n_inputs") or ""
+    # n_input_clients input clients with client_input_count inputs each. An
+    # older request's n_inputs (input total) is read as that many
+    # single-input clients.
+    n_input_clients = int(job.get("n_input_clients") or job.get("n_inputs") or 0)
+    client_input_count = int(job.get("client_input_count") or 1)
+    n_inputs = n_input_clients * client_input_count
+    client_certs = expected_client_certs(n_input_clients)
+    execution_id = execution_id_for(job_id)
 
     min_parties = 2 * threshold + 1
     if num_parties < min_parties or num_parties > DEPLOYED_PARTIES:
@@ -247,8 +302,9 @@ def handler(event, context):
     pending = {}
 
     coord_stream = f"coordinator/{job_id}"
-    coord_script = build_coord_script(node_certs, num_parties, threshold, n_inputs, backend,
-                                       coord_stream, ping_snippet("coord", addr_book))
+    coord_script = build_coord_script(node_certs, num_parties, threshold, n_inputs, client_certs,
+                                       backend, execution_id, coord_stream,
+                                       ping_snippet("coord", addr_book))
     pending["coordinator"] = (COORD_INSTANCE_ID, send_ssm(COORD_INSTANCE_ID, coord_script))
 
     log_streams = {"coordinator": coord_stream}
@@ -258,8 +314,9 @@ def handler(event, context):
         stream = f"party{i}/{job_id}"
         script = build_party_script(
             i, 9000 + i, 16180 + i, program_s3_key, program_basename, program_path,
-            n_inputs, backend, curve, num_parties, threshold, coord_addr,
-            bootstrap_addr if i != 0 else "", stream, ping_snippet(f"node{i}", addr_book),
+            client_certs, client_input_count, backend, curve, num_parties, threshold, coord_addr,
+            bootstrap_addr if i != 0 else "", execution_id, stream,
+            ping_snippet(f"node{i}", addr_book),
         )
         pending[f"party{i}"] = (PARTY_INSTANCE_IDS[i], send_ssm(PARTY_INSTANCE_IDS[i], script))
         log_streams[f"party{i}"] = stream
@@ -270,7 +327,7 @@ def handler(event, context):
     except Exception as e:
         fail(job_id, f"failed to start nodes: {e}")
 
-    update_job(job_id, endpoints=endpoints, log_streams=log_streams)
+    update_job(job_id, endpoints=endpoints, log_streams=log_streams, execution_id=execution_id)
     print(f"[{job_id}] all nodes started.", flush=True)
 
-    return {"job_status": "RUNNING", "endpoints": endpoints}
+    return {"job_status": "RUNNING", "endpoints": endpoints, "execution_id": execution_id}

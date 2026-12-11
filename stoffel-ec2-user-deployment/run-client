@@ -5,6 +5,9 @@
 # submitted through the API - see run-program).
 # Requires the StoffelVM binary to be built: cargo build --release in ../StoffelVM/
 #
+# The program (for its typed client inputs) and the execution ID come from
+# client-env.sh, which ./run-program writes once a job's nodes are up.
+#
 # Usage: ./run-client <client_id> [inputs [client_index]] [--outputs N]
 #   Input client:  ./run-client 0 "1 2 3"
 #   Output-only:   ./run-client 0 --outputs 2
@@ -21,6 +24,15 @@ OUTPUTS=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --outputs) OUTPUTS="$2"; shift 2 ;;
+        # A leading minus followed by a digit or dot is a negative input
+        # ("-5", "-2.5,3"), not an option.
+        -[0-9.]*)
+            if [ -z "$INPUTS" ]; then
+                INPUTS="$1"
+            else
+                CLIENT_INDEX="$1"
+            fi
+            shift ;;
         -*) echo "Unknown option: $1" >&2; exit 1 ;;
         *)
             if [ -z "$INPUTS" ]; then
@@ -70,8 +82,15 @@ if [ ! -f "$BINARY" ]; then
     exit 1
 fi
 
+if [ -z "${EXECUTION_ID:-}" ] || [ -z "${PROGRAM:-}" ]; then
+    echo "client-env.sh has no EXECUTION_ID/PROGRAM - submit the job with ./run-program, which writes them" >&2
+    exit 1
+fi
+
 set -- \
     --client \
+    --program "$PROGRAM" \
+    --execution-id "$EXECUTION_ID" \
     --servers "$SERVERS" \
     --n-parties "$N_PARTIES" \
     --threshold "$THRESHOLD" \
