@@ -52,6 +52,11 @@ while [ $# -gt 0 ]; do
         --delay)        NET_DELAY="$2";    shift 2 ;;
         --one-off)      MODE=one-off;      shift ;;
         --standing)     MODE=standing;     shift ;;
+        # A leading minus followed by a digit or dot is a negative input
+        # ("-5", "-2.5,3"), not an option.
+        -[0-9.]*)
+            if [ -z "$INPUTS" ]; then INPUTS="$1"; else CLIENT_INDEX="$1"; fi
+            shift ;;
         -*) echo "Unknown option: $1" >&2; usage ;;
         *)
             if [ -z "$INPUTS" ]; then INPUTS="$1"; else CLIENT_INDEX="$1"; fi
