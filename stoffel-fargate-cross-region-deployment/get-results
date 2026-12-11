@@ -190,7 +190,7 @@ exec_secs = {}
 for source, message in entries:
     if not re.fullmatch(r'node\d+', source):
         continue
-    m = re.search(r'MPC preprocessing complete! PP_SECS: (\S+)', message)
+    m = re.search(r'preprocessing complete! PP_SECS: (\S+)', message)
     if m:
         try:
             pp_secs[source] = float(m.group(1))
