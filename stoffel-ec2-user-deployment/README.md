@@ -64,3 +64,33 @@ export API_KEY=<api-key-value>
 ./get-logs <job_id>
 ./get-results <job_id>
 ```
+
+## Operator notes
+
+### Certificate trust
+
+The coordinator, the parties and `run-client` are addressed by IP address and
+use the self-signed identities from `../ids`, so they all run with
+`--allow-self-signed-cohort` (`run-coord` directly, the parties through
+`STOFFEL_ALLOW_SELF_SIGNED_COHORT=true`): TLS encrypts every connection but
+does not authenticate the peer. `run-coord` and `stoffel-run` refuse a
+non-loopback endpoint without an explicit trust choice. Pinning a cohort CA
+root (`--cohort-ca-root`) requires addressing the coordinator and parties by
+the DNS names their certificates carry; see StoffelVM's README, "Cohort CA
+root and endpoint addressing".
+
+### Deploying
+
+The instances are Graviton (`t4g.small`, arm64) and the images are built for
+arm64, so they build natively on an arm64 machine. The Amazon Linux 2023 AMI
+is pinned in `cdk.context.json`, so a new AMI release never replaces the
+instances on an unrelated `cdk deploy`. To move to a newer AMI deliberately:
+`npx cdk context --reset <ssm:...al2023-ami-kernel-6.1-arm64... key>`.
+
+`./cdk-deploy-reuse-images [cdk deploy args...]` deploys without rebuilding
+either image: it reuses the coordinator and party images the stack currently
+runs (from its `CoordImageUri`/`PartyImageUri` outputs), so infrastructure or
+Lambda changes don't wait on `docker build` and don't pick up local edits in
+`../StoffelVM` or `../stoffel-mpc-coordinator`. Pass the same
+`-c auth_token=...` the stack was deployed with, if any, or the instances
+restart.

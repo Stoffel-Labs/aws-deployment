@@ -48,11 +48,11 @@ place of the Fargate deployment's single long-running orchestrator task.
                                 ▼
                        ┌─────────────────────────────────────────────────────────┐
                        │                      Compute layer                       │
-                       │  Coordinator EC2 instance (t3.small, always-on)          │
+                       │  Coordinator EC2 instance (t4g.small, always-on)         │
                        │    - Elastic IP known at `cdk deploy` time               │
                        │    - each job docker-runs a fresh container on it        │
                        │                                                          │
-                       │  Party0..N-1 EC2 instances (t3.small, always-on)         │
+                       │  Party0..N-1 EC2 instances (t4g.small, always-on)        │
                        │    - Elastic IP + private IP known at `cdk deploy` time  │
                        │    - program pulled onto local disk via `aws s3 cp`      │
                        │    - each job docker-runs a fresh container on them      │
@@ -116,7 +116,7 @@ anyway (coordinator/parties for external MPC clients, parties for `aws s3
 cp`), so there's nothing that would need a NAT Gateway's private-subnet
 routing.
 
-- **Coordinator instance**: one `t3.small` EC2 instance running Amazon
+- **Coordinator instance**: one `t4g.small` (arm64) EC2 instance running Amazon
   Linux 2023 with Docker. `_base_user_data` installs Docker, logs into ECR,
   and pre-pulls the coordinator image - all at first boot, so the very
   first real job never pays for that pull. `/etc/stoffel-env` is written
@@ -124,7 +124,7 @@ routing.
   `docker run --env-file /etc/stoffel-env` a job or `run-nodes` issues
   later.
 - **Party instances**: `num_parties` (CDK context, default 5, max 10)
-  `t3.small` EC2 instances, same base setup plus `PROGRAM_S3_BUCKET` read
+  `t4g.small` (arm64) EC2 instances, same base setup plus `PROGRAM_S3_BUCKET` read
   access and a `/home/ec2-user/programs` directory for downloaded programs.
   Party0 is the "leader" other parties dial into, same role as in the
   Fargate deployment - just addressed by a stable private IP now instead of

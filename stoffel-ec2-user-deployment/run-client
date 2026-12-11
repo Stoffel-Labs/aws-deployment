@@ -78,6 +78,7 @@ set -- \
     --off-chain-coord "${COORD_PUBLIC_IP}:31415" \
     --cert "${IDS_DIR}/pub/clients/client${CLIENT_ID}.crt" \
     --key "${IDS_DIR}/priv/clients/client${CLIENT_ID}.der" \
+    --allow-self-signed-cohort \
     --timestamp 0
 
 if [ -n "$INPUTS" ]; then

@@ -121,7 +121,12 @@ def build_coord_script(node_certs, num_parties, threshold, n_inputs, backend, st
         "--server-cert /app/ids/pub/coord.crt --server-key /app/ids/priv/coord.der "
         f"--n {num_parties} --t {threshold} --n-inputs {n_inputs or 0} --backend {backend} "
         "--output-clients /app/ids/pub/clients/client0.crt,/app/ids/pub/clients/client1.crt "
-        f"--initial-mpc-nodes {node_certs}"
+        f"--initial-mpc-nodes {node_certs} "
+        # The coordinator and parties are addressed by IP address and use the
+        # self-signed identities from ../ids, and run-coord refuses a
+        # non-loopback listener without an explicit trust choice. Pinning a
+        # cohort CA root (--cohort-ca-root) would need DNS addressing.
+        "--allow-self-signed-cohort"
     )
     entry = f'/app/run-coord {run_coord_args}; EXIT=$?; {pings} exit $EXIT'
     # No `docker login`/`docker pull` here on purpose: the image was already
@@ -164,6 +169,10 @@ def build_party_script(
         "STOFFEL_MPC_BACKEND": backend,
         "STOFFEL_MPC_CURVE": curve,
         "STOFFEL_COORD_ADDR": coord_addr,
+        # IP-addressed with ../ids' self-signed identities: see
+        # build_coord_script. docker/entrypoint.sh turns this into
+        # stoffel-run's --allow-self-signed-cohort.
+        "STOFFEL_ALLOW_SELF_SIGNED_COHORT": "true",
     }
     if n_inputs:
         env["STOFFEL_CLIENT_INPUT_TOTAL"] = n_inputs
@@ -183,7 +192,7 @@ def build_party_script(
     return "\n".join([
         "set -e",
         "mkdir -p /home/ec2-user/programs",
-        f"aws s3 cp s3://{PROGRAM_S3_BUCKET}/{program_s3_key} /home/ec2-user/programs/{program_basename}",
+        f"aws s3 cp --only-show-errors s3://{PROGRAM_S3_BUCKET}/{program_s3_key} /home/ec2-user/programs/{program_basename}",
         # Identity cert/key are no longer baked into the party image (see
         # ../StoffelVM/Dockerfile.benchmark-flexible) - fetch this party's
         # own node cert/key fresh from S3 on every job start, same as the
@@ -194,9 +203,9 @@ def build_party_script(
         # (see app.py's IdsS3Uri output) always picks up current certs,
         # regardless of when this instance itself booted.
         "mkdir -p /home/ec2-user/ids/pub/nodes /home/ec2-user/ids/priv/nodes",
-        f"aws s3 cp s3://{PROGRAM_S3_BUCKET}/ids/pub/nodes/node{party_id}.crt "
+        f"aws s3 cp --only-show-errors s3://{PROGRAM_S3_BUCKET}/ids/pub/nodes/node{party_id}.crt "
         f"/home/ec2-user/ids/pub/nodes/node{party_id}.crt",
-        f"aws s3 cp s3://{PROGRAM_S3_BUCKET}/ids/priv/nodes/node{party_id}.der "
+        f"aws s3 cp --only-show-errors s3://{PROGRAM_S3_BUCKET}/ids/priv/nodes/node{party_id}.der "
         f"/home/ec2-user/ids/priv/nodes/node{party_id}.der",
         f"docker rm -f {CONTAINER_NAME} >/dev/null 2>&1 || true",
         f"docker run -d --name {CONTAINER_NAME} --network host --log-driver awslogs "

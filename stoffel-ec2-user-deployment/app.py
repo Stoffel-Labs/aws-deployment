@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
 import os
+from dataclasses import dataclass
+
 import aws_cdk as cdk
 from aws_cdk import (
     CfnOutput,
@@ -10,6 +12,7 @@ from aws_cdk import (
     aws_apigateway as apigateway,
     aws_dynamodb as dynamodb,
     aws_ec2 as ec2,
+    aws_ecr as ecr,
     aws_ecr_assets as ecr_assets,
     aws_iam as iam,
     aws_lambda as _lambda,
@@ -21,6 +24,24 @@ from aws_cdk import (
     aws_stepfunctions_tasks as sfn_tasks,
 )
 from constructs import Construct
+
+
+@dataclass
+class ExistingImage:
+    """Stand-in for a DockerImageAsset that's already in ECR - the two
+    attributes this stack reads off one. See the stack's image setup and
+    ./cdk-deploy-reuse-images."""
+    image_uri: str
+    repository: ecr.IRepository
+
+
+# Absolute, not "../stoffel-mpc-coordinator": DockerImageAsset stages the
+# party image's build context (../StoffelVM) into cdk.out before running
+# `docker build`, so a relative --build-context path would no longer point at
+# the coordinator checkout by then.
+COORDINATOR_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "stoffel-mpc-coordinator")
+)
 
 
 class StoffelEc2UserDeploymentStack(Stack):
@@ -92,8 +113,11 @@ class StoffelEc2UserDeploymentStack(Stack):
     N_PARTIES_MAX = 10
     DEFAULT_NUM_PARTIES = 5
     DEFAULT_THRESHOLD = 1
-    COORD_INSTANCE_TYPE = "t3.small"
-    NODE_INSTANCE_TYPE = "t3.small"
+    # Graviton (arm64), matching the arm64 images below, so they build
+    # natively on an arm64 machine instead of under QEMU. t4g.small is the
+    # arm64 counterpart of the previous t3.small (2 vCPU, 2 GiB).
+    COORD_INSTANCE_TYPE = "t4g.small"
+    NODE_INSTANCE_TYPE = "t4g.small"
     CONTAINER_NAME = "stoffel-run"
 
     def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
@@ -150,17 +174,28 @@ class StoffelEc2UserDeploymentStack(Stack):
 
         log_group = logs.LogGroup(self, "Logs", retention=logs.RetentionDays.ONE_WEEK)
 
-        coord_image = ecr_assets.DockerImageAsset(
+        # Optional `-c coord_image_uri=<uri> -c party_image_uri=<uri>` (see
+        # ./cdk-deploy-reuse-images): use an image that's already in ECR
+        # (normally the one currently deployed) instead of building one from
+        # source, so `cdk deploy` skips `docker build` and leaves the image
+        # URIs - and therefore the instances' user data - unchanged.
+        coord_image_uri = self.node.try_get_context("coord_image_uri")
+        party_image_uri = self.node.try_get_context("party_image_uri")
+        coord_image = self._existing_image("CoordImageRepo", coord_image_uri) if coord_image_uri else ecr_assets.DockerImageAsset(
             self, "CoordImage",
             directory="../stoffel-mpc-coordinator",
-            platform=ecr_assets.Platform.LINUX_AMD64,
+            platform=ecr_assets.Platform.LINUX_ARM64,
             file="Dockerfile.benchmark",
         )
-        party_image = ecr_assets.DockerImageAsset(
+        party_image = self._existing_image("PartyImageRepo", party_image_uri) if party_image_uri else ecr_assets.DockerImageAsset(
             self, "PartyImage",
             directory="../StoffelVM",
-            platform=ecr_assets.Platform.LINUX_AMD64,
+            platform=ecr_assets.Platform.LINUX_ARM64,
             file="Dockerfile.benchmark",
+            # Dockerfile.benchmark's `COPY --from=coordinator` names an
+            # external build context, not a stage. Without it, Docker treats
+            # "coordinator" as an image reference and the build fails.
+            build_contexts={"coordinator": COORDINATOR_DIR},
         )
 
         uploads_bucket = self._add_uploads_bucket()
@@ -220,7 +255,31 @@ class StoffelEc2UserDeploymentStack(Stack):
     # Compute layer: persistent EC2 instances                                #
     # ---------------------------------------------------------------------- #
 
-    def _base_user_data(self, instance: ec2.Instance, image: ecr_assets.DockerImageAsset, auth_token: str):
+    def _existing_image(self, construct_id: str, image_uri: str) -> ExistingImage:
+        # <registry>/<repository>:<tag>
+        repository_name = image_uri.split("/", 1)[1].rsplit(":", 1)[0]
+        return ExistingImage(
+            # Same Fn::Sub form DockerImageAsset.image_uri synthesizes to, so
+            # the instances' user data stays byte-identical in the template -
+            # a plain string resolving to the same URI would still count as a
+            # UserData change to CloudFormation and restart every instance.
+            image_uri=cdk.Fn.sub(image_uri.replace(".amazonaws.com/", ".${AWS::URLSuffix}/", 1)),
+            repository=ecr.Repository.from_repository_name(self, construct_id, repository_name),
+        )
+
+    @staticmethod
+    def _machine_image() -> ec2.IMachineImage:
+        # cached_in_context pins the AMI ID in cdk.context.json at first
+        # synth. Without it CloudFormation re-resolves the "latest AL2023"
+        # SSM parameter on every deploy, so the first `cdk deploy` after AWS
+        # publishes a new AMI silently replaces every instance - invisible in
+        # `cdk diff`, since the template itself doesn't change. To move to a
+        # newer AMI deliberately: `npx cdk context --reset <key>`.
+        return ec2.MachineImage.latest_amazon_linux2023(
+            cpu_type=ec2.AmazonLinuxCpuType.ARM_64, cached_in_context=True,
+        )
+
+    def _base_user_data(self, instance: ec2.Instance, image: ecr_assets.DockerImageAsset | ExistingImage, auth_token: str):
         # Pre-pulling the image at boot means the very first real job never
         # pays a cold `docker pull` - the whole point of this deployment is
         # minimizing launch latency, and a multi-hundred-MB pull would
@@ -254,13 +313,13 @@ class StoffelEc2UserDeploymentStack(Stack):
         vpc: ec2.Vpc,
         sg: ec2.SecurityGroup,
         log_group: logs.LogGroup,
-        image: ecr_assets.DockerImageAsset,
+        image: ecr_assets.DockerImageAsset | ExistingImage,
         auth_token: str,
     ):
         instance = ec2.Instance(
             self, "CoordInstance",
             instance_type=ec2.InstanceType(self.COORD_INSTANCE_TYPE),
-            machine_image=ec2.MachineImage.latest_amazon_linux2023(),
+            machine_image=self._machine_image(),
             vpc=vpc,
             vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PUBLIC),
             security_group=sg,
@@ -282,14 +341,14 @@ class StoffelEc2UserDeploymentStack(Stack):
         vpc: ec2.Vpc,
         sg: ec2.SecurityGroup,
         log_group: logs.LogGroup,
-        image: ecr_assets.DockerImageAsset,
+        image: ecr_assets.DockerImageAsset | ExistingImage,
         auth_token: str,
         uploads_bucket: s3.Bucket,
     ):
         instance = ec2.Instance(
             self, f"Party{party_id}Instance",
             instance_type=ec2.InstanceType(self.NODE_INSTANCE_TYPE),
-            machine_image=ec2.MachineImage.latest_amazon_linux2023(),
+            machine_image=self._machine_image(),
             vpc=vpc,
             vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PUBLIC),
             security_group=sg,
@@ -391,9 +450,9 @@ class StoffelEc2UserDeploymentStack(Stack):
         log_group: logs.LogGroup,
         coord_instance: ec2.Instance,
         coord_eip: ec2.CfnEIP,
-        coord_image: ecr_assets.DockerImageAsset,
+        coord_image: ecr_assets.DockerImageAsset | ExistingImage,
         parties: list,
-        party_image: ecr_assets.DockerImageAsset,
+        party_image: ecr_assets.DockerImageAsset | ExistingImage,
     ):
         instance_ids = [coord_instance.instance_id] + [p[0].instance_id for p in parties]
         instance_arns = [

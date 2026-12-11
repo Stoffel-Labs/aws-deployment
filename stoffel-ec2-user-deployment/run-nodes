@@ -234,7 +234,10 @@ run_coord_args = (
     '--server-cert /app/ids/pub/coord.crt --server-key /app/ids/priv/coord.der '
     f'--n {num_parties} --t {threshold} --n-inputs {n_inputs or 0} --backend {backend} '
     '--output-clients /app/ids/pub/clients/client0.crt,/app/ids/pub/clients/client1.crt '
-    f'--initial-mpc-nodes {node_certs}'
+    f'--initial-mpc-nodes {node_certs} '
+    # IP-addressed with ../ids' self-signed identities - see
+    # lambdas/start_job.py's build_coord_script.
+    '--allow-self-signed-cohort'
 )
 entry = f'/app/run-coord {run_coord_args}; EXIT=\$?; {pings} exit \$EXIT'
 lines = [
@@ -296,6 +299,8 @@ env = {
     'STOFFEL_MPC_BACKEND': backend,
     'STOFFEL_MPC_CURVE': curve,
     'STOFFEL_COORD_ADDR': coord_addr,
+    # docker/entrypoint.sh turns this into stoffel-run's --allow-self-signed-cohort.
+    'STOFFEL_ALLOW_SELF_SIGNED_COHORT': 'true',
 }
 if n_inputs:
     env['STOFFEL_CLIENT_INPUT_TOTAL'] = n_inputs
@@ -320,7 +325,7 @@ lines = [
     # from the uploads bucket before every run, same re-pull-per-run choice
     # already made above for the image itself.
     'mkdir -p /home/ec2-user/ids',
-    'aws s3 sync s3://\$UPLOADS_BUCKET/ids/ /home/ec2-user/ids/ --region \$REGION',
+    'aws s3 sync --only-show-errors s3://\$UPLOADS_BUCKET/ids/ /home/ec2-user/ids/ --region \$REGION',
     f'docker run -d --name \$CONTAINER_NAME --network host --log-driver awslogs '
     f'--log-opt awslogs-region=\$REGION --log-opt awslogs-group=\$LOG_GROUP --log-opt awslogs-stream={stream} '
     f'-v /home/ec2-user/programs:/app/programs:ro -v /home/ec2-user/ids:/app/ids:ro --env-file /etc/stoffel-env {env_flags} '
