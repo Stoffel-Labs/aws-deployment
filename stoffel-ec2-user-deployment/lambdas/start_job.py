@@ -170,19 +170,20 @@ def build_coord_script(node_certs, num_parties, threshold, n_inputs, client_cert
     if client_certs:
         run_coord_args += f" --output-clients {','.join(client_certs)}"
     entry = f'/app/run-coord {run_coord_args}; EXIT=$?; {pings} exit $EXIT'
-    # No `docker login`/`docker pull` here on purpose: the image was already
-    # pulled into every instance's local cache at boot (see
-    # _base_user_data in app.py), and `docker run` against an already-cached
-    # local tag needs neither - skipping both is what keeps this script's
-    # SSM round trip short. The operator-facing run-nodes script does
-    # re-pull, since picking up a freshly redeployed image matters more
-    # there than shaving latency off it.
+    # Log in and pull before every run: the boot-time pre-pull (see
+    # _base_user_data in app.py) only covers the image the instance was
+    # created with, and a later `cdk deploy` with new images updates the
+    # instance in place without re-running user data. A pull of an image
+    # that is already cached is a quick no-op.
     return "\n".join([
         "set -e",
         # The coordinator image carries no identities: fetch the coordinator's
         # own certificate/key plus the party and client certificates it
         # checks, and mount them at /app/ids.
         *fetch_ids_lines(["pub/coord.crt", "priv/coord.der"], num_parties, client_certs),
+        f"aws ecr get-login-password --region {REGION} | docker login --username AWS "
+        f"--password-stdin {COORD_IMAGE_URI.split('/')[0]} >/dev/null",
+        f"docker pull --quiet {COORD_IMAGE_URI}",
         f"docker rm -f {CONTAINER_NAME} >/dev/null 2>&1 || true",
         f"docker run -d --name {CONTAINER_NAME} --network host --log-driver awslogs "
         f"--log-opt awslogs-region={REGION} --log-opt awslogs-group={LOG_GROUP_NAME} --log-opt awslogs-stream={stream} "
@@ -255,6 +256,10 @@ def build_party_script(
             [f"pub/nodes/node{party_id}.crt", f"priv/nodes/node{party_id}.der"],
             num_parties, client_certs,
         ),
+        # Same as build_coord_script: pick up a redeployed image.
+        f"aws ecr get-login-password --region {REGION} | docker login --username AWS "
+        f"--password-stdin {PARTY_IMAGE_URI.split('/')[0]} >/dev/null",
+        f"docker pull --quiet {PARTY_IMAGE_URI}",
         f"docker rm -f {CONTAINER_NAME} >/dev/null 2>&1 || true",
         f"docker run -d --name {CONTAINER_NAME} --network host --log-driver awslogs "
         f"--log-opt awslogs-region={REGION} --log-opt awslogs-group={LOG_GROUP_NAME} --log-opt awslogs-stream={stream} "
