@@ -72,9 +72,14 @@ def handler(event, context):
         if status == "exited":
             if exit_code not in ("0", ""):
                 failures.append(f"party{i}: exit {exit_code}")
+        elif status == "missing":
+            # StartJob only returns once every node's `docker run -d` has
+            # succeeded, and the containers are not auto-removed, so a missing
+            # container was removed (or never created) and will never exit.
+            # Counting it as running would hold the job lock forever.
+            failures.append(f"party{i}: container missing")
         else:
-            # "running", "missing" (not started/reaped yet), or anything
-            # else - keep polling.
+            # "running", "created", or anything else - keep polling.
             still_running = True
 
     if still_running:
