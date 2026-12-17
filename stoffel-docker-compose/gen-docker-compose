@@ -4,7 +4,7 @@
 Usage:
   ./gen-docker-compose --mode one-off --num-parties <n> --threshold <t> [-o <file>]
   ./gen-docker-compose --mode standing --num-parties <n> --threshold <t> --pool-id <64-hex>
-                       [--reservoir-burst-capacity <n>] [-o <file>]
+                       [--reservoir-burst-capacity <n>] [--browser] [-o <file>]
 
 Modes:
   one-off             Coordinator started with --one-off, parties run one program
@@ -366,7 +366,7 @@ def store_volume(i: int, n: int, t: int) -> str:
     return f"party{i}-store-{owner[:12]}"
 
 
-def gen_standing(n: int, t: int, pool_id: str, burst: int) -> str:
+def gen_standing(n: int, t: int, pool_id: str, burst: int, browser: bool) -> str:
     mode = "standing"
     node_certs = ",".join(f"/app/ids/pub/nodes/node{i}.crt" for i in range(n))
     state = os.path.join(SCRIPT_DIR, "state", "standing")
@@ -403,7 +403,22 @@ def gen_standing(n: int, t: int, pool_id: str, burst: int) -> str:
         f'      - "{node_certs}"',
         "      - --operator-certs",
         "      - /app/operator/operator.crt",
-    ] + command_args(TRUST_ARGS) + healthcheck(31415) + [
+    ] + command_args(TRUST_ARGS)
+    # A browser signs the address it dialed into its requests, so each listener has to know it.
+    # Passkeys belong to a site name, and browsers only count localhost as one without a domain.
+    browser_mount = f"      - {state}/browser-tls:/app/browser-tls:ro"
+    if browser:
+        lines += command_args([
+            "--browser-bind-addr", "0.0.0.0:31416",
+            "--browser-cert", "/app/browser-tls/cert.pem",
+            "--browser-key", "/app/browser-tls/key.pem",
+            "--webauthn-rp-id", "localhost",
+            "--browser-audience", "localhost:31416",
+        ])
+        lines += ["    ports:", '      - "127.0.0.1:31416:31416"']
+        lines.insert(lines.index(f"      - {state}/operator/operator.crt:/app/operator/operator.crt:ro") + 1,
+                     browser_mount)
+    lines += healthcheck(31415) + [
         "    networks:",
         "      stoffel:",
         f"        ipv4_address: {coord_ip(mode)}",
@@ -454,6 +469,15 @@ def gen_standing(n: int, t: int, pool_id: str, burst: int) -> str:
             "--admitted-store /app/standing-store/admitted "
             "--local-store /app/standing-store/local/vm.redb"
         )
+        browser_port = 18180 + i
+        if browser:
+            run_args += (
+                f" --browser-rpc-bind 0.0.0.0:{browser_port} "
+                "--browser-tls-cert-chain /app/browser-tls/cert.pem "
+                "--browser-tls-key /app/browser-tls/key.pem "
+                "--webauthn-rp-id localhost "
+                f"--browser-audience localhost:{browser_port}"
+            )
         lines += [f"  party{i}:", "    <<: *party", "    command:", "      - |"]
         lines += indent(NETEM_SNIPPET + [
             "mkdir -p /app/standing-store/preproc /app/standing-store/admitted /app/standing-store/local",
@@ -471,6 +495,8 @@ def gen_standing(n: int, t: int, pool_id: str, burst: int) -> str:
             f"      - {IDS}/priv/nodes/node{i}.der:/app/ids/priv/nodes/node{i}.der:ro",
             f"      - {store_volume(i, n, t)}:/app/standing-store",
         ]
+        if browser:
+            lines += [browser_mount, "    ports:", f'      - "127.0.0.1:{browser_port}:{browser_port}"']
         lines += ["    depends_on:", "      coordinator:", "        condition: service_healthy"]
         lines += ["    networks:", "      stoffel:", f"        ipv4_address: {ip}", ""]
 
@@ -485,6 +511,8 @@ def main():
     parser.add_argument("--threshold", type=int, default=1)
     parser.add_argument("--pool-id", help="standing only: nonzero 64-hex physical mesh identity")
     parser.add_argument("--reservoir-burst-capacity", type=int, default=9)
+    parser.add_argument("--browser", action="store_true",
+                        help="standing only: also let browsers connect, on localhost (see ./serve-web)")
     parser.add_argument("--cohort-trust", choices=["self-signed", "pinned"], default="self-signed",
                         help="self-signed: ../ids; pinned: state/cohort-ids from ./gen-cohort-ids")
     parser.add_argument("-o", "--output", default=None,
@@ -517,7 +545,8 @@ def main():
         pool = args.pool_id or ""
         if len(pool) != 64 or any(c not in "0123456789abcdef" for c in pool) or set(pool) == {"0"}:
             parser.error("--mode standing needs --pool-id: nonzero, 64 lowercase hex characters")
-        out = gen_standing(args.num_parties, args.threshold, pool, args.reservoir_burst_capacity)
+        out = gen_standing(args.num_parties, args.threshold, pool, args.reservoir_burst_capacity,
+                           args.browser)
 
     if args.output == "-":
         sys.stdout.write(out)

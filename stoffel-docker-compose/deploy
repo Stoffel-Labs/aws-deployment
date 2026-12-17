@@ -20,7 +20,10 @@
 # Certificate trust comes from STOFFEL_COHORT_TRUST (self-signed, the default,
 # or pinned; see README and ./gen-cohort-ids).
 #
-# Usage: ./deploy [--num-parties <n>] [--threshold <t>] [--reservoir-burst-capacity <n>] [--ready-timeout <seconds>]
+# --browser also lets browsers on this machine take part, for ./serve-web. This
+# publishes ports 31416 and 18180 onwards on localhost.
+#
+# Usage: ./deploy [--num-parties <n>] [--threshold <t>] [--browser] [--reservoir-burst-capacity <n>] [--ready-timeout <seconds>]
 set -e
 . "$(dirname "$0")/common"
 
@@ -28,12 +31,14 @@ NUM_PARTIES=5
 THRESHOLD=1
 RESERVOIR_BURST_CAPACITY=9
 READY_TIMEOUT=180
+BROWSER=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --num-parties) NUM_PARTIES="$2"; shift 2 ;;
         --threshold) THRESHOLD="$2"; shift 2 ;;
         --reservoir-burst-capacity) RESERVOIR_BURST_CAPACITY="$2"; shift 2 ;;
+        --browser) BROWSER=1; shift ;;
         --ready-timeout) READY_TIMEOUT="$2"; shift 2 ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
@@ -108,6 +113,16 @@ elif [ "$(cat "$OPERATOR/trust" 2>/dev/null)" != self-signed ]; then
 fi
 echo "$COHORT_TRUST" > "$OPERATOR/trust"
 
+# One certificate for ./serve-web, the coordinator and the parties, so that it
+# has to be accepted in the browser only once.
+BROWSER_TLS="$STANDING_STATE/browser-tls"
+if [ -n "$BROWSER" ] && ! openssl x509 -in "$BROWSER_TLS/cert.pem" -noout -checkend 604800 >/dev/null 2>&1; then
+    mkdir -p "$BROWSER_TLS"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
+        -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost" \
+        -keyout "$BROWSER_TLS/key.pem" -out "$BROWSER_TLS/cert.pem" 2>/dev/null
+fi
+
 # Snapshot the outgoing mesh's logs before --force-recreate replaces it.
 if [ -f "$STANDING_COMPOSE" ] && [ -n "$(compose_standing ps -aq 2>/dev/null)" ]; then
     mkdir -p "$DIR/logs/standing"
@@ -118,7 +133,7 @@ fi
 
 "$DIR/gen-docker-compose" --mode standing --num-parties "$NUM_PARTIES" --threshold "$THRESHOLD" \
     --pool-id "$POOL_ID" --reservoir-burst-capacity "$RESERVOIR_BURST_CAPACITY" \
-    --cohort-trust "$COHORT_TRUST"
+    --cohort-trust "$COHORT_TRUST" ${BROWSER:+--browser}
 
 # The executions of the old mesh are gone, and so is their ID for ./run-client.
 rm -f "$STANDING_STATE/env" "$STANDING_STATE/last-run"
@@ -166,6 +181,7 @@ cat > "$STANDING_STATE/env" <<EOF
 NUM_PARTIES=$NUM_PARTIES
 THRESHOLD=$THRESHOLD
 COHORT_TRUST=$COHORT_TRUST
+BROWSER=$BROWSER
 EOF
 set_current_mode standing
 

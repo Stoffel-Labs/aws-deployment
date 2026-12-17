@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Serve the browser examples of ../stoffel-ec2-user-deployment-persistent (voting,
+calculator) for the local standing mesh, with the part of that deployment's API their
+pages use.
+
+Usage: ./serve-web [--port <n>]
+
+The mesh has to run with browser access: ./deploy --browser. Then open
+https://localhost/ and accept the warning about the self-signed certificate. The browser
+uses the same certificate for the coordinator and the parties.
+
+The operator pages (start.html) ask for an API key: this prints it. Passkeys, which the
+calculator and the normal election need, are registered at
+https://localhost/register?label=<name>. The parties read the registered clients when they
+start, so run ./deploy --browser again afterwards. The open election needs no passkeys.
+
+The coordinator accepts passkeys only from https://localhost, so with another --port than
+443 only the open election works. Only this machine can connect.
+"""
+import argparse
+import base64
+import hashlib
+import hmac
+import http.server
+import json
+import os
+import re
+import secrets
+import ssl
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+DIR = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(DIR)
+WEB = os.path.join(REPO, "stoffel-ec2-user-deployment-persistent", "web")
+STANDING = os.path.join(DIR, "state", "standing")
+STATE = os.path.join(DIR, "state", "web")
+PKG = os.path.join(STATE, "pkg")
+REGISTRATIONS = os.path.join(STATE, "registrations.json")
+RP_ID = "localhost"
+
+CERTIFICATE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,200}\.crt")
+NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,200}")
+EXECUTION_RE = re.compile(r"[0-9a-f]{64}")
+
+LOCK = threading.Lock()  # one ./run or ./cancel at a time; also guards the dicts below
+TOKENS = {}       # registration token -> {"label", "challenge"}
+EXECUTIONS = {}   # execution ID -> status, as GET /executions/<id> returns it
+
+
+class ApiError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def read_env(path):
+    with open(path) as file:
+        pairs = (line.strip().split("=", 1) for line in file if "=" in line)
+        return {key: value.strip('"') for key, value in pairs}
+
+
+def mesh():
+    try:
+        env = read_env(os.path.join(STANDING, "env"))
+    except FileNotFoundError:
+        sys.exit("ERROR: no standing mesh yet - run ./deploy --browser first")
+    if env.get("BROWSER") != "1":
+        sys.exit("ERROR: the standing mesh has no browser access - run ./deploy --browser")
+    return env
+
+
+def ids_dir(env):
+    pinned = env.get("COHORT_TRUST") == "pinned"
+    return os.path.join(DIR, "state", "cohort-ids") if pinned else os.path.join(REPO, "ids")
+
+
+def build_wasm_client():
+    print("Building the browser client (slow when StoffelVM changed)...", flush=True)
+    vm = os.path.join(REPO, "StoffelVM")
+    image = "stoffel-wasm-client"
+    subprocess.run(["docker", "build", "-q", "-t", image,
+                    "-f", os.path.join(vm, "Dockerfile.wasm-client"), vm],
+                   check=True, stdout=subprocess.DEVNULL)
+    os.makedirs(PKG, exist_ok=True)
+    subprocess.run(["docker", "run", "--rm", "-v", f"{PKG}:/out", image,
+                    "sh", "-c", "cp -r /build/web-pkg/. /out/"], check=True)
+
+
+def node_public_key(path):
+    """The P-256 key of a node's certificate, as an uncompressed point in hex."""
+    pem = subprocess.run(["openssl", "x509", "-inform", "DER", "-in", path, "-noout", "-pubkey"],
+                         check=True, capture_output=True).stdout
+    spki = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "DER"],
+                          input=pem, check=True, capture_output=True).stdout
+    return spki[-65:].hex()
+
+
+def config(env, origin):
+    endpoints = {"coordinator_browser": "localhost:31416"}
+    keys = []
+    for i in range(int(env["NUM_PARTIES"])):
+        endpoints[f"party{i}_browser"] = f"localhost:{18180 + i}"
+        keys.append(node_public_key(os.path.join(ids_dir(env), "pub", "nodes", f"node{i}.crt")))
+    return {"apiUrl": f"{origin}/api", "endpoints": endpoints, "nodePublicKeys": keys}
+
+
+def load_registrations():
+    try:
+        with open(REGISTRATIONS) as file:
+            return json.load(file)
+    except FileNotFoundError:
+        return []
+
+
+def passkey_from_attestation(credential, challenge, origin):
+    """The public key (65-byte point) of a new passkey, as navigator.credentials.create()
+    returned it. Its attestation is "none", so there is no signature to check."""
+    client_data = json.loads(bytes(credential["response"]["clientDataJSON"]))
+    expected = base64.urlsafe_b64encode(challenge).rstrip(b"=").decode()
+    if (client_data.get("type"), client_data.get("challenge"), client_data.get("origin")) != (
+            "webauthn.create", expected, origin):
+        raise ValueError("the passkey was created for another request")
+    attestation = bytes(credential["response"]["attestationObject"])
+    at = attestation.index(b"hauthData") + len(b"hauthData")
+    size_bytes = {0x58: 1, 0x59: 2}[attestation[at]]
+    size = int.from_bytes(attestation[at + 1:at + 1 + size_bytes], "big")
+    data = attestation[at + 1 + size_bytes:][:size]
+    if data[:32] != hashlib.sha256(RP_ID.encode()).digest() or not data[32] & 0x40:
+        raise ValueError("the passkey is not for this site")
+    key = data[55 + int.from_bytes(data[53:55], "big"):]
+    # COSE map of an ES256 key: ... -2: x (32 bytes), -3: y (32 bytes)
+    match = re.search(rb"\x21\x58\x20(.{32})\x22\x58\x20(.{32})", key, re.DOTALL)
+    if not match:
+        raise ValueError("the passkey is not a P-256 key")
+    return b"\x04" + match[1] + match[2]
+
+
+def script(*args):
+    done = subprocess.run([os.path.join(DIR, args[0]), *args[1:]], capture_output=True, text=True)
+    if done.returncode != 0:
+        errors = [line for line in done.stderr.splitlines() if line.strip()]
+        raise ApiError(400, errors[-1] if errors else f"{args[0]} failed")
+
+
+def start_execution(body):
+    program = body.get("program_name")
+    if not isinstance(program, str) or not NAME_RE.fullmatch(program):
+        raise ApiError(400, "program_name is required")
+    if body.get("admission", "pre-registered") == "open":
+        arguments = ["--open"]
+    else:
+        clients = body.get("clients")
+        if not isinstance(clients, list) or not clients:
+            raise ApiError(400, "clients must be a list of {certificate, manifest_slot}")
+        pairs = []
+        for client in clients:
+            certificate, slot = client.get("certificate"), client.get("manifest_slot")
+            if (not isinstance(certificate, str) or not CERTIFICATE_RE.fullmatch(certificate)
+                    or type(slot) is not int or slot < 0):
+                raise ApiError(400, "clients must be a list of {certificate, manifest_slot}")
+            pairs.append((slot, f"{certificate}:{slot}"))
+        # The coordinator numbers clients in the order they are named.
+        arguments = ["--clients", ",".join(pair for _, pair in sorted(pairs))]
+    with LOCK:
+        script("run", program, *arguments)
+        execution = read_env(os.path.join(STANDING, "last-run"))["EXECUTION_ID"]
+        EXECUTIONS[execution] = {"execution_id": execution, "status": "RUNNING", "program_name": program}
+        return 202, EXECUTIONS[execution]
+
+
+def get_execution(execution):
+    if execution not in EXECUTIONS:
+        raise ApiError(404, "execution not found")
+    return 200, EXECUTIONS[execution]
+
+
+def cancel_execution(execution):
+    with LOCK:
+        _, status = get_execution(execution)
+        script("cancel", execution)
+        status["status"] = "CANCELLED"
+        return 200, status
+
+
+def registered_clients():
+    """Only clients the running parties know: registered before the mesh was deployed."""
+    deployed_at = os.path.getmtime(os.path.join(STANDING, "env"))
+    return 200, {"clients": [
+        {key: client[key] for key in ("client_name", "label", "created_at")}
+        for client in load_registrations() if client["time"] < deployed_at
+    ]}
+
+
+def registration_options(body):
+    with LOCK:
+        token = TOKENS.get(body.get("token"))
+        if not token:
+            raise ApiError(404, "this registration link is invalid or has already been used")
+        token["challenge"] = secrets.token_bytes(32)
+        return 200, {"challenge": list(token["challenge"])}
+
+
+def register_client(body, origin):
+    with LOCK:
+        token = TOKENS.get(body.get("token"))
+        if not token or not token.get("challenge"):
+            raise ApiError(404, "this registration link is invalid or has already been used")
+        try:
+            key = passkey_from_attestation(body["credential"], token["challenge"], origin)
+        except (KeyError, IndexError, TypeError, ValueError) as error:
+            raise ApiError(400, f"could not read the passkey: {error}") from error
+        name = f"client-{body['token'][:24]}"
+        # The parties accept a bare public key in place of a certificate.
+        with open(os.path.join(ids_dir(mesh()), "pub", "clients", f"{name}.crt"), "wb") as file:
+            file.write(key)
+        clients = load_registrations()
+        clients.append({"client_name": name, "label": token["label"], "time": time.time(),
+                        "created_at": datetime.now(timezone.utc).isoformat()})
+        with open(REGISTRATIONS, "w") as file:
+            json.dump(clients, file, indent=2)
+        del TOKENS[body["token"]]
+    print(f"Registered {name} ({token['label'] or 'no label'}). Run ./deploy --browser to let it take part.", flush=True)
+    return 200, {"client_name": name}
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=WEB, **kwargs)
+
+    def translate_path(self, path):
+        prefix = "/shared/pkg/"
+        route = urlsplit(path).path
+        if route.startswith(prefix):
+            return os.path.join(PKG, os.path.basename(route))
+        return super().translate_path(path)
+
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def log_message(self, *_args):
+        pass
+
+    def reply(self, status, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        if url.path == "/shared/config.json":
+            self.reply(200, self.server.config)
+        elif url.path == "/register":
+            token = secrets.token_hex(24)
+            label = parse_qs(url.query).get("label", [""])[0]
+            with LOCK:
+                TOKENS[token] = {"label": label}
+            query = urlencode({"token": token, "api": self.server.config["apiUrl"], "label": label})
+            self.send_response(302)
+            self.send_header("Location", f"/shared/register.html?{query}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif url.path.startswith("/api/"):
+            self.api("GET", url.path[4:])
+        else:
+            super().do_GET()
+
+    def do_POST(self):
+        self.api("POST", urlsplit(self.path).path.removeprefix("/api"))
+
+    def api(self, method, path):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 1 << 20:
+                self.close_connection = True
+                raise ApiError(413, "request too large")
+            try:
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except ValueError as error:
+                raise ApiError(400, "invalid JSON body") from error
+            if not isinstance(body, dict):
+                raise ApiError(400, "invalid JSON body")
+            # As on AWS, the one-time link is what allows a registration, not the key.
+            if (method, path) == ("POST", "/client-registrations/options"):
+                return self.reply(*registration_options(body))
+            if (method, path) == ("POST", "/client-registrations"):
+                return self.reply(*register_client(body, self.server.origin))
+            if not hmac.compare_digest(self.headers.get("x-api-key", ""), self.server.api_key):
+                raise ApiError(403, "wrong API key")
+            if (method, path) == ("GET", "/client-registrations"):
+                return self.reply(*registered_clients())
+            if (method, path) == ("POST", "/executions"):
+                return self.reply(*start_execution(body))
+            parts = path.strip("/").split("/")
+            if len(parts) >= 2 and parts[0] == "executions" and EXECUTION_RE.fullmatch(parts[1]):
+                if method == "GET" and len(parts) == 2:
+                    return self.reply(*get_execution(parts[1]))
+                if method == "POST" and parts[2:] == ["cancel"]:
+                    return self.reply(*cancel_execution(parts[1]))
+            raise ApiError(404, "not found")
+        except ApiError as error:
+            self.reply(error.status, {"error": str(error)})
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    context = None
+
+    def verify_request(self, _request, client_address):
+        # Bound to every address, because macOS lets normal users take port 443 only so.
+        return client_address[0] == "127.0.0.1"
+
+    def finish_request(self, request, client_address):
+        # Here and not on the listening socket, so a slow handshake only blocks its own thread.
+        request.settimeout(60)
+        try:
+            with self.context.wrap_socket(request, server_side=True) as connection:
+                super().finish_request(connection, client_address)
+        except OSError:
+            pass  # e.g. a browser that does not accept the certificate yet
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--port", type=int, default=443)
+    args = parser.parse_args()
+    env = mesh()
+    if env["NUM_PARTIES"] != "5" or env["THRESHOLD"] != "1":
+        sys.exit("ERROR: the pages expect 5 parties and threshold 1 - run ./deploy --browser without other values")
+    build_wasm_client()
+
+    key_file = os.path.join(STATE, "api-key")
+    if not os.path.exists(key_file):
+        with open(os.open(key_file, os.O_WRONLY | os.O_CREAT, 0o600), "w") as file:
+            file.write(secrets.token_hex(16))
+    with open(key_file) as file:
+        api_key = file.read().strip()
+
+    try:
+        server = Server(("", args.port), Handler)
+    except OSError as error:
+        sys.exit(f"ERROR: cannot listen on port {args.port}: {error.strerror} (--port uses another one)")
+    server.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls = os.path.join(STANDING, "browser-tls")
+    server.context.load_cert_chain(os.path.join(tls, "cert.pem"), os.path.join(tls, "key.pem"))
+    server.origin = "https://localhost" + ("" if args.port == 443 else f":{args.port}")
+    server.api_key = api_key
+    server.config = config(env, server.origin)
+    print(f"Serving {server.origin}/")
+    print(f"  API key:            {api_key}")
+    print(f"  open election:      {server.origin}/voting-open/start.html")
+    print(f"  register a passkey: {server.origin}/register?label=<name>", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

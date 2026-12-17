@@ -9,8 +9,8 @@ Runs a StoffelVM MPC cluster locally with Docker Compose, in two ways:
 
 One-off and standing are separate Compose projects (`stoffel-one-off` on
 `172.28.0.0/16`, `stoffel-standing` on `172.29.0.0/16`) with their own volumes.
-No host ports are published, since clients run as containers on the cluster's
-network, so a one-off cluster and a standing mesh can run at the same time.
+No host ports are published (except with `./deploy --browser`), since clients run as
+containers on the cluster's network, so a one-off cluster and a standing mesh can run at the same time.
 
 ## Prerequisites
 
@@ -88,6 +88,25 @@ By default `client<i>` of `../ids` takes client slot `i` of the program.
 ./run voting --open
 ./run-client 7 1 --client-slot 0-2           # any client ID, the lowest free slot
 ```
+
+### Browser examples
+
+The voting and calculator pages of `../stoffel-ec2-user-deployment-persistent/web` also
+run against the local mesh:
+
+```sh
+./upload-program voting; ./upload-program calculator
+./deploy --browser
+./serve-web                                  # prints the links and the API key
+```
+
+Open `https://localhost/` and accept the warning about the self-signed certificate. The
+open election works right away. The others need passkeys: register one per client at
+`https://localhost/register?label=<name>`, then run `./deploy --browser` again, because
+the parties read the registered clients at startup. Registering adds the client to the
+mesh's identity set (`pub/clients/client-<...>.crt`). Only this machine can connect.
+
+### Programs
 
 The parties load their programs once at startup, so a newly uploaded or rebuilt
 program needs another `./deploy`, which restarts the mesh and interrupts every
@@ -183,7 +202,8 @@ outputs are gone then. A standing mesh keeps them for 60 seconds.
 | `common` | Shared shell helpers (paths, Compose wrappers, submitting executions) |
 | `gen-docker-compose` | Generates the compose file for a mode; called by `run-nodes`/`deploy` |
 | `client-entrypoint` | Client container entrypoint (netem, then `stoffel run-node --client` with the cluster's trust flags) |
+| `serve-web` | Serves the browser examples and their API for the standing mesh |
 | `gen-cohort-ids`, `cohort-ca/` | Issues a pinned identity set with a disposable stoffel-ca (see "Certificate trust") |
 | `profile-pid.bt` | Per-PID bpftrace profile used by one-off containers |
-| `state/` (gitignored) | Generated compose files, current topology and trust mode, standing pool ID, programs, party certs, operator identity, last execution, `cohort-ids/` |
+| `state/` (gitignored) | Generated compose files, current topology and trust mode, standing pool ID, programs, party certs, operator identity, last execution, browser certificate, passkey registrations, `cohort-ids/` |
 | `logs/`, `client-logs/`, `profiles/` (gitignored) | Run output |
