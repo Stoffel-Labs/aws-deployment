@@ -419,7 +419,7 @@ export class StoffelBrowserClient {
   }
 
   /** Polls `browser_execution_status` on the coordinator until it reports `round`. */
-  async waitForRound(round, { onWaiting } = {}) {
+  async waitForRound(round, { onWaiting, timeoutMs } = {}) {
     return poll(
       `Waiting for ${round}`,
       async () => {
@@ -431,12 +431,36 @@ export class StoffelBrowserClient {
         );
         return status.round === round ? status : null;
       },
-      { onWaiting },
+      { onWaiting, timeoutMs },
     );
   }
 
   async executionStatus() {
     return this._signedCall("coordinator", this.coordinator, "browser_execution_status", {});
+  }
+
+  /** Reserves the `count` consecutive input indices starting at `inputIndex`, once everybody
+   * has joined. The nodes hand out mask shares only after every client has reserved, so call
+   * this as soon as the client has joined: `submitInputs` then need not wait until the others
+   * have decided on their inputs. It does it itself otherwise. Safe to call again, also after
+   * a reload. */
+  reserveInputs(inputIndex, count, { onWaiting } = {}) {
+    this._reservation ??= (async () => {
+      // The coordinator refuses a second reservation, and the first one still holds.
+      if ((await this.executionStatus()).own_input_reserved) return;
+      // People may take any time to join.
+      await this.waitForRound("InputMaskReservation", { onWaiting, timeoutMs: Infinity });
+      await this._signedCall(
+        "coordinator",
+        this.coordinator,
+        "browser_reserve_mask_indices",
+        Array.from({ length: count }, (_, offset) => inputIndex + offset),
+      );
+    })().catch((error) => {
+      this._reservation = null;
+      throw error;
+    });
+    return this._reservation;
   }
 
   /** Reserves the `typedInputs.length` consecutive input indices starting at `inputIndex`
@@ -447,13 +471,7 @@ export class StoffelBrowserClient {
    * this one call. */
   async submitInputs(inputIndex, typedInputs, { onWaiting } = {}) {
     const count = typedInputs.length;
-    await this.waitForRound("InputMaskReservation", { onWaiting });
-    await this._signedCall(
-      "coordinator",
-      this.coordinator,
-      "browser_reserve_mask_indices",
-      Array.from({ length: count }, (_, offset) => inputIndex + offset),
-    );
+    await this.reserveInputs(inputIndex, count, { onWaiting });
 
     const maskResponses = await this._collectMaskShares(inputIndex, count, { onWaiting });
     const masked = this.wasmExecution.mask_inputs(BigInt(inputIndex), typedInputs, maskResponses);

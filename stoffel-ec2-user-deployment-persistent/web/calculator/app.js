@@ -157,6 +157,11 @@ async function unlockIdentity() {
     return;
   }
 
+  // In the background, as in voting: sealing then only waits until both have joined.
+  client
+    .reserveInputs(inputIndices[0], inputIndices.length)
+    .catch((error) => console.warn("could not reserve yet", error));
+
   operand.disabled = false;
   computeButton.disabled = false;
 }

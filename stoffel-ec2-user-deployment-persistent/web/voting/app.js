@@ -132,6 +132,10 @@ async function unlockIdentity() {
     return;
   }
 
+  // In the background: the vote can be sent as soon as everybody has joined, not only once
+  // everybody has decided. If this fails, casting the vote tries again and shows the error.
+  client.reserveInputs(inputIndex, 1).catch((error) => console.warn("could not reserve yet", error));
+
   setNetwork(`Voter ${voterSlot + 1} ready`, "ready");
   voteChoice.disabled = false;
   castButton.disabled = false;
