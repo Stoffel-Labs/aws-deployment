@@ -15,16 +15,15 @@
 #
 # Usage: API_KEY=... ./run-program <program-filename> [--num-parties <n>] [--threshold <t>]
 #                      [--backend avss|honeybadger] [--curve <curve>]
-#                      [--n-input-clients <n>] [--client-input-count <n>] [--input-total <n>]
-#   --n-input-clients: number of input clients (client0..client<n-1>)
-#   --client-input-count: inputs per client, as the program's manifest declares (default 1)
-#   --input-total <n>: older form of --n-input-clients <n> with one input each
+#                      [--n-clients <n>]
+#   --n-clients: how many clients (client0..client<n-1>) take part, for a program that
+#                accepts any number of them. Others declare their clients themselves.
 set -e
 
 DEFAULT_API_URL="https://ucqjuheb5b.execute-api.eu-north-1.amazonaws.com/prod"
 
 usage() {
-    echo "Usage: $0 <program-filename> [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>] [--n-input-clients <n>] [--client-input-count <n>] [--input-total <n>]" >&2
+    echo "Usage: $0 <program-filename> [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>] [--n-clients <n>]" >&2
     echo "  e.g.: $0 client_mul.stflb --num-parties 5 --threshold 1" >&2
     exit 1
 }
@@ -37,9 +36,7 @@ NUM_PARTIES="5"
 THRESHOLD="1"
 BACKEND="honeybadger"
 CURVE="bls12-381"
-N_INPUTS=""
-N_INPUT_CLIENTS=""
-CLIENT_INPUT_COUNT=""
+N_CLIENTS=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -47,9 +44,7 @@ while [ $# -gt 0 ]; do
         --threshold)   THRESHOLD="$2"; shift 2 ;;
         --backend)     BACKEND="$2"; shift 2 ;;
         --curve)       CURVE="$2"; shift 2 ;;
-        --input-total) N_INPUTS="$2"; shift 2 ;;
-        --n-input-clients) N_INPUT_CLIENTS="$2"; shift 2 ;;
-        --client-input-count) CLIENT_INPUT_COUNT="$2"; shift 2 ;;
+        --n-clients)   N_CLIENTS="$2"; shift 2 ;;
         *) echo "Unknown option: $1" >&2; usage ;;
     esac
 done
@@ -123,13 +118,11 @@ echo "  num_parties: $NUM_PARTIES"
 echo "  threshold:   $THRESHOLD"
 echo "  backend:     $BACKEND"
 echo "  curve:       $CURVE"
-[ -n "$N_INPUTS" ] && echo "  input total: $N_INPUTS"
-[ -n "$N_INPUT_CLIENTS" ] && echo "  input clients: $N_INPUT_CLIENTS"
-[ -n "$CLIENT_INPUT_COUNT" ] && echo "  inputs per client: $CLIENT_INPUT_COUNT"
+[ -n "$N_CLIENTS" ] && echo "  clients:     $N_CLIENTS"
 
 JOB_PAYLOAD=$(python3 -c "
 import json, sys
-program_key, num_parties, threshold, backend, curve, n_inputs, n_input_clients, client_input_count = sys.argv[1:9]
+program_key, num_parties, threshold, backend, curve, n_clients = sys.argv[1:7]
 payload = {
     'program_key': program_key,
     'num_parties': int(num_parties),
@@ -137,14 +130,10 @@ payload = {
     'backend': backend,
     'curve': curve,
 }
-if n_inputs:
-    payload['n_inputs'] = int(n_inputs)
-if n_input_clients:
-    payload['n_input_clients'] = int(n_input_clients)
-if client_input_count:
-    payload['client_input_count'] = int(client_input_count)
+if n_clients:
+    payload['n_clients'] = int(n_clients)
 print(json.dumps(payload))
-" "$PROGRAM_KEY" "$NUM_PARTIES" "$THRESHOLD" "$BACKEND" "$CURVE" "$N_INPUTS" "$N_INPUT_CLIENTS" "$CLIENT_INPUT_COUNT")
+" "$PROGRAM_KEY" "$NUM_PARTIES" "$THRESHOLD" "$BACKEND" "$CURVE" "$N_CLIENTS")
 
 SUBMIT_RESPONSE=$(api_call POST /jobs "$JOB_PAYLOAD")
 JOB_ID=$(printf '%s\n' "$SUBMIT_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin)['job_id'])")
@@ -187,16 +176,18 @@ if [ -n "$HAS_ENDPOINTS" ]; then
 import json, sys
 d = json.load(sys.stdin)
 e = d['endpoints']
-program, num_parties, threshold = sys.argv[1:4]
+program, num_parties, threshold, backend, curve = sys.argv[1:6]
 print('COORD_PUBLIC_IP=' + e['coordinator'].rsplit(':', 1)[0])
 for i in range(int(num_parties)):
     print(f'PARTY{i}_PUBLIC_IP=' + e[f'party{i}'].rsplit(':', 1)[0])
 print(f'N_PARTIES={num_parties}')
 print(f'THRESHOLD={threshold}')
+print(f'BACKEND={backend}')
+print(f'CURVE={curve}')
 print('EXECUTION_ID=' + d['execution_id'])
 print(f'PROGRAM={program}')
 print('JOB_ID=' + d['job_id'])
-" "$(cd "$(dirname "$PROGRAM")" && pwd)/$(basename "$PROGRAM")" "$NUM_PARTIES" "$THRESHOLD" > client-env.sh
+" "$(cd "$(dirname "$PROGRAM")" && pwd)/$(basename "$PROGRAM")" "$NUM_PARTIES" "$THRESHOLD" "$BACKEND" "$CURVE" > client-env.sh
     echo "Wrote client-env.sh - run your clients now, e.g. ./run-client 0 \"<inputs>\"."
 fi
 echo "Check status with:        ./get-program-status $JOB_ID"

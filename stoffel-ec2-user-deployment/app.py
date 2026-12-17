@@ -231,6 +231,9 @@ class StoffelEc2UserDeploymentStack(Stack):
             coord_instance, coord_eip, coord_image,
             parties, party_image,
         )
+        # The coordinator instance reads each program's client slots with the
+        # party image's stoffel (see lambdas/start_job.py).
+        party_image.repository.grant_pull(coord_instance.role)
 
         state_machine = self._add_state_machine(lock_table, start_job_fn, check_job_status_fn, finish_job_fn)
 
@@ -481,14 +484,14 @@ class StoffelEc2UserDeploymentStack(Stack):
             "PARTY_IMAGE_URI": party_image.image_uri,
         }
 
-        def make_fn(name: str, handler: str) -> _lambda.Function:
+        def make_fn(name: str, handler: str, timeout_s: int = 120) -> _lambda.Function:
             fn = _lambda.Function(
                 self, name,
                 runtime=_lambda.Runtime.PYTHON_3_12,
                 handler=handler,
                 code=_lambda.Code.from_asset("lambdas"),
                 environment=env,
-                timeout=Duration.seconds(120),
+                timeout=Duration.seconds(timeout_s),
                 memory_size=256,
             )
             jobs_table.grant_read_write_data(fn)
@@ -503,7 +506,7 @@ class StoffelEc2UserDeploymentStack(Stack):
             ))
             return fn
 
-        start_job_fn = make_fn("StartJobFn", "start_job.handler")
+        start_job_fn = make_fn("StartJobFn", "start_job.handler", timeout_s=300)
         check_job_status_fn = make_fn("CheckJobStatusFn", "check_job_status.handler")
         finish_job_fn = make_fn("FinishJobFn", "finish_job.handler")
         return start_job_fn, check_job_status_fn, finish_job_fn

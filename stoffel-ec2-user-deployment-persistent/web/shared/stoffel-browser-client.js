@@ -109,14 +109,19 @@ function toBytesArray(bytes) {
   return Array.from(bytes);
 }
 
-/** Byte payloads on the coordinator's and nodes' wire (masked inputs, mask shares, output
- * shares) are standard base64 strings - the coordinator's `WireBytes`. Masked inputs and mask
- * shares pass through the WASM client in that form; output shares are decrypted here in JS. */
-function base64ToBytes(value) {
-  const binary = atob(value);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return bytes;
+/** The nodes' public keys in the coordinator's node roster order, which sorts them by key. A
+ * node's position there is also its share index, and need not match its place in `partyUrls`. */
+function rosterKeys(nodePublicKeys) {
+  return nodePublicKeys
+    .map((key) => {
+      const hex = key.toLowerCase();
+      if (!/^04[0-9a-f]{128}$/.test(hex)) {
+        throw new Error("a node public key must be an uncompressed P-256 point in hex");
+      }
+      return hex;
+    })
+    .sort()
+    .map((hex) => Uint8Array.from(hex.match(/../g), (byte) => Number.parseInt(byte, 16)));
 }
 
 function hexToExecutionIdBytes(executionIdHex) {
@@ -126,6 +131,15 @@ function hexToExecutionIdBytes(executionIdHex) {
   return Array.from({ length: 32 }, (_, index) =>
     Number.parseInt(executionIdHex.slice(index * 2, index * 2 + 2), 16),
   );
+}
+
+/** `nodePublicKeys` from the hosted site's own config.json (see the CDK stack's
+ * `_add_web_deployment`), for the constructor's option of that name. */
+export async function loadNodePublicKeys() {
+  const response = await fetch(new URL("./config.json", import.meta.url));
+  const keys = response.ok ? (await response.json()).nodePublicKeys : undefined;
+  if (!keys) throw new Error("this site's config.json does not name the nodes' public keys");
+  return keys;
 }
 
 /** One server connection's worth of session state: the JSON-RPC socket plus this
@@ -148,6 +162,9 @@ export class StoffelBrowserClient {
    *   kept separate since a browser client only ever opens direct connections to the
    *   parties it needs to, not necessarily all of them)
    * @param {number} options.threshold
+   * @param {string[]} options.nodePublicKeys every node's P-256 public key (uncompressed
+   *   point, hex), in any order. Outputs count only if signed by one of these, so they must
+   *   come from the site's own configuration, never from the coordinator or a URL parameter
    * @param {"memory"|"indexeddb"} [options.persistence] passed straight to
    *   `WebauthnSession` unless `options.identity` is given instead
    * @param {WebauthnSession} [options.identity] an already-constructed `WebauthnSession`,
@@ -166,6 +183,7 @@ export class StoffelBrowserClient {
     partyUrls,
     parties,
     threshold,
+    nodePublicKeys,
     persistence,
     identity,
     admission = "pre-registered",
@@ -181,6 +199,10 @@ export class StoffelBrowserClient {
     this.partyUrls = partyUrls;
     this.parties = parties;
     this.threshold = threshold;
+    if (nodePublicKeys?.length !== parties) {
+      throw new Error(`expected the public keys of ${parties} nodes, got ${nodePublicKeys?.length ?? 0}`);
+    }
+    this.nodePublicKeys = rosterKeys(nodePublicKeys);
     this.maskShareQuorum = 2 * threshold + 1;
     this.identity = identity ?? new WebauthnSession({ persistence });
 
@@ -336,7 +358,7 @@ export class StoffelBrowserClient {
    * rejects a stale/unknown session token - see the design plan's stale-session fallback. */
   async _signedCall(role, socket, method, bodyValue) {
     const body = textEncoder.encode(JSON.stringify(bodyValue));
-    const request = await this._buildSignedRequest(role, method, body);
+    const request = await this._buildSignedRequest(role, socket, method, body);
     try {
       return await socket.call(method, [
         { execution_id: hexToExecutionIdBytes(this.executionId), request },
@@ -345,14 +367,14 @@ export class StoffelBrowserClient {
       if (!/session token/i.test(error.message)) throw error;
       await this.identity.forgetBinding(this.executionId, role);
       await this.bind();
-      const retryRequest = await this._buildSignedRequest(role, method, body);
+      const retryRequest = await this._buildSignedRequest(role, socket, method, body);
       return socket.call(method, [
         { execution_id: hexToExecutionIdBytes(this.executionId), request: retryRequest },
       ]);
     }
   }
 
-  async _buildSignedRequest(role, method, body) {
+  async _buildSignedRequest(role, socket, method, body) {
     const binding = await this.identity.getBinding(this.executionId, role);
     if (!binding) throw new Error(`not bound to ${role} yet - call bind() first`);
 
@@ -371,14 +393,19 @@ export class StoffelBrowserClient {
       // `created` crosses the wasm-bindgen boundary as a u64, which maps to BigInt (same
       // convention the old nonce counter used) - the plain-number `created` further below
       // is a separate value, for the outgoing JSON-RPC payload, where BigInt isn't valid.
-      const message = authenticationMessage(method, this.executionId, BigInt(created), nonce, body);
-      const sessionTokenBytes = textEncoder.encode(binding.sessionToken);
-      const fullMessage = new Uint8Array(message.length + sessionTokenBytes.length);
-      fullMessage.set(message, 0);
-      fullMessage.set(sessionTokenBytes, message.length);
-
+      // The audience is the server as this page was configured to dial it, so that a node
+      // cannot pass this request on to another one.
+      const message = authenticationMessage(
+        method,
+        this.executionId,
+        BigInt(created),
+        nonce,
+        body,
+        new URL(socket.url).host,
+        binding.sessionToken,
+      );
       const ecdsaPublicKey = await this.identity.getEcdsaPublicKey(this.executionId);
-      const signature = await this.identity.sign(this.executionId, fullMessage);
+      const signature = await this.identity.sign(this.executionId, message);
       return {
         public_key: toBytesArray(ecdsaPublicKey),
         created,
@@ -429,14 +456,23 @@ export class StoffelBrowserClient {
     );
 
     const maskResponses = await this._collectMaskShares(inputIndex, count, { onWaiting });
-    const masked = toPlain(
-      this.wasmExecution.mask_inputs(BigInt(inputIndex), typedInputs, maskResponses),
-    );
+    const masked = this.wasmExecution.mask_inputs(BigInt(inputIndex), typedInputs, maskResponses);
 
-    await this.waitForRound("InputCollection", { onWaiting });
+    const status = await this.waitForRound("InputCollection", { onWaiting });
+    // Every node checks this signature, so the coordinator cannot alter the inputs.
+    const signature = await this.identity.sign(
+      this.executionId,
+      this.wasmExecution.masked_inputs_message(
+        Uint8Array.from(status.registration_nonce),
+        status.client_index,
+        BigInt(inputIndex),
+        masked,
+      ),
+    );
     await this._signedCall("coordinator", this.coordinator, "browser_submit_masked_inputs", {
-      reserved_indices: masked.map((entry) => entry.reserved_index),
-      masked_inputs: masked.map((entry) => entry.masked_input),
+      first_index: inputIndex,
+      masked_inputs: toPlain(masked).map((entry) => entry.masked_input),
+      signature: toBytesArray(signature),
     });
   }
 
@@ -484,29 +520,41 @@ export class StoffelBrowserClient {
     info.set(infoDomain, 0);
     info.set(executionIdBytes, infoDomain.length);
 
-    // The coordinator answers with one slot per party, in party order, once enough parties
-    // have sent their shares; a party that has not sent yet leaves its slot empty. A slot that
-    // is empty or does not decrypt (a faulty party) becomes an empty plaintext, which
-    // reconstruct_outputs skips by position. If what arrived so far does not reconstruct, the
-    // coordinator keeps every share, so this asks again until later shares make it work.
+    // The coordinator answers with one signed item per node, in arrival order, once enough
+    // nodes have sent their shares. `verify_outputs` drops items the named node did not sign
+    // and puts the rest in node order. A node whose item is missing or does not decrypt becomes
+    // an empty plaintext, which reconstruct_outputs skips by position. If what arrived so far
+    // does not reconstruct, the coordinator keeps every share, so this asks again until later
+    // shares make it work.
+    const status = await this.executionStatus();
+    const registrationNonce = Uint8Array.from(status.registration_nonce);
     let attempts = 0;
     return poll(
       "Waiting for outputs",
       async () => {
-        const encrypted = await this._signedCall(
+        const items = await this._signedCall(
           "coordinator",
           this.coordinator,
           "browser_output_shares",
           {},
         );
-        if (!encrypted) return null;
+        if (!items) return null;
+        const encrypted = this.wasmExecution.verify_outputs(
+          registrationNonce,
+          status.client_index,
+          this.nodePublicKeys,
+          items,
+        );
         const plaintexts = await Promise.all(
-          encrypted.map(async ([encappedKey, ciphertext]) => {
-            if (!encappedKey || !ciphertext) return new Uint8Array();
+          encrypted.map(async ({ encapped_key: encappedKey, ciphertext }) => {
+            if (!encappedKey.length) return new Uint8Array();
             try {
               return await this.identity.decryptShare(
                 this.executionId,
-                { encapped_key: base64ToBytes(encappedKey), ciphertext: base64ToBytes(ciphertext) },
+                {
+                  encapped_key: Uint8Array.from(encappedKey),
+                  ciphertext: Uint8Array.from(ciphertext),
+                },
                 info,
               );
             } catch (_error) {

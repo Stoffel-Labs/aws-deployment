@@ -1,6 +1,6 @@
 #!/bin/sh
 # (Re)start the persistent standing-node mesh: the off-chain coordinator and
-# every party, each as a long-lived `stoffel-run --standing-node` container
+# every party, each as a long-lived `stoffel run-node --standing-node` container
 # that stays up across many executions instead of being replaced per run.
 # Mirrors ../stoffel-ec2-cross-region-deployment/standing-deploy, adapted to
 # a single-region CDK stack (this deployment always runs the mesh across
@@ -65,13 +65,12 @@ LAST_PARTY=$((NUM_PARTIES - 1))
 
 REGION="$(aws configure get region)"
 DEPLOY_ID="$(date +%s)-$$"
-AUTH_TOKEN="${STOFFEL_AUTH_TOKEN:-1}"
 
 # standing_pool_id - deterministic nonzero 64-hex pool ID for this mesh's
 # physical identity, derived from the AWS account ID so every operator on
 # the same account computes the same value without sharing a state file.
 # The preprocessing reservoir's identity is derived from this (see
-# standing_preproc_pool_program_id in stoffel-run), so it MUST stay stable
+# standing_preproc_pool_program_id in StoffelVM), so it MUST stay stable
 # across ./deploy runs or every restart looks like a fresh mesh and rebuilds
 # preprocessing from scratch. Override with STOFFEL_STANDING_POOL_ID for an
 # isolated/test deployment.
@@ -141,12 +140,16 @@ COORD_INSTANCE=$(get_output CoordInstanceId)
 COORD_IMAGE_URI=$(get_output CoordImageUri)
 PARTY_IMAGE_URI=$(get_output PartyImageUri)
 ASSETS_BUCKET=$(get_output AssetsBucketName)
-PARTY_CONTROL_TABLE=$(get_output PartyControlTableName)
-if [ -z "$PARTY_CONTROL_TABLE" ] || [ "$PARTY_CONTROL_TABLE" = "None" ]; then
-    echo "ERROR: could not resolve PartyControlTableName from stack $STACK" >&2
-    exit 1
-fi
 
+# The coordinator takes executions only from the operator identity listed here, so without
+# it the mesh would come up and never be able to run anything.
+for KEY in ids/pub/operator.crt ids/priv/operator.der; do
+    aws s3api head-object --bucket "$ASSETS_BUCKET" --key "$KEY" >/dev/null 2>&1 || {
+        echo "ERROR: s3://$ASSETS_BUCKET/$KEY not accessible" >&2
+        echo "  Run ./generate-operator-id, then ./upload-ids ../ids" >&2
+        exit 1
+    }
+done
 # Browser TLS is entirely optional and auto-detected: if ./upload-browser-tls-cert
 # has ever uploaded a cert chain + key, every container gets a second listener
 # for browser clients (see stoffel-mpc-coordinator's browser_rpc module) in
@@ -163,7 +166,7 @@ for KEY in browser-tls/cert-chain.pem browser-tls/key.pem; do
     }
 done
 
-# The WebAuthn relying party ID (--webauthn-rp-id on both run-coord and stoffel-run) has to
+# The WebAuthn relying party ID (--webauthn-rp-id on the coordinator and every party) has to
 # be the voting *website's* own hostname - the origin navigator.credentials.get()/create()
 # actually run against in the voter's browser (register.html/webauthn-session.js both use
 # window.location.hostname) - not anything about the coordinator's own network identity. The
@@ -191,25 +194,52 @@ else
     echo "  browser TLS: disabled (run ./upload-browser-tls-cert to enable, then re-deploy)"
 fi
 
+require_output() {
+    VALUE=$(get_output "$1")
+    if [ -z "$VALUE" ] || [ "$VALUE" = "None" ]; then
+        echo "ERROR: could not resolve $1 from stack $STACK" >&2
+        return 1
+    fi
+    echo "$VALUE"
+}
+
+private_ip() {
+    aws ec2 describe-instances --instance-ids "$1" \
+        --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text
+}
+
 NODE_CERTS=""
 IDX=0
 while [ "$IDX" -le "$LAST_PARTY" ]; do
-    eval "PARTY_INSTANCE_$IDX=\$(get_output Party${IDX}InstanceId)"
-    eval "CHECK=\$PARTY_INSTANCE_$IDX"
-    if [ -z "$CHECK" ] || [ "$CHECK" = "None" ]; then
-        echo "ERROR: could not resolve Party${IDX}InstanceId" >&2
-        exit 1
-    fi
+    INSTANCE=$(require_output "Party${IDX}InstanceId")
+    PUBLIC_IP=$(require_output "Party${IDX}PublicIp")
+    PRIVATE_IP=$(private_ip "$INSTANCE")
+    eval "PARTY_INSTANCE_$IDX=\$INSTANCE"
+    eval "PARTY_PUBLIC_IP_$IDX=\$PUBLIC_IP"
+    eval "PARTY_PRIVATE_IP_$IDX=\$PRIVATE_IP"
     NODE_CERTS="${NODE_CERTS:+$NODE_CERTS,}/app/ids/pub/nodes/node${IDX}.crt"
     IDX=$((IDX + 1))
 done
-PARTY0_PRIVATE_IP=$(aws ec2 describe-instances --instance-ids "$PARTY_INSTANCE_0" \
-    --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text)
-COORD_PRIVATE_IP=$(aws ec2 describe-instances --instance-ids "$COORD_INSTANCE" \
-    --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text)
+COORD_PRIVATE_IP=$(private_ip "$COORD_INSTANCE")
+COORD_PUBLIC_IP=$(require_output CoordPublicIp)
+
+# peers_of <party-id> - every other party's mesh address. Only hints for where to dial: who
+# is a member comes from the coordinator's roster.
+peers_of() {
+    PEERS=""
+    I=0
+    while [ "$I" -le "$LAST_PARTY" ]; do
+        if [ "$I" -ne "$1" ]; then
+            eval "PEER_IP=\$PARTY_PRIVATE_IP_$I"
+            PEERS="${PEERS:+$PEERS,}${PEER_IP}:$((9000 + I))"
+        fi
+        I=$((I + 1))
+    done
+    echo "$PEERS"
+}
 
 # Every party needs the full roster's public certificates under
-# --party-cert-dir, which stoffel-run's standing loader requires named
+# --party-cert-dir, which the standing loader requires named
 # cert<n>.crt (load_standing_party_public_keys) - the ids/ tree instead
 # names them node<n>.crt, so re-derive the party-certs roster on the
 # instance rather than uploading a second copy to S3.
@@ -223,33 +253,34 @@ node_certs_snippet() {
     echo "$SNIPPET"
 }
 
-# build_coord_script <log-group> <stream> <image> <bucket> <auth-token> <n> <t> <node-certs> \
-#   <ready-timeout> <browser-enabled> <browser-port> <webauthn-rp-id>
+# build_coord_script <region> <log-group> <stream> <image> <bucket> <container> <t> \
+#   <node-certs> <ready-timeout> <browser-enabled> <browser-port> <webauthn-rp-id> \
+#   <browser-audience> <party-image>
 build_coord_script() {
     python3 -c "
 import sys
-(region, log_group, stream, image, bucket, auth_token, container, n, t, node_certs, ready_timeout,
- browser_enabled, browser_port, webauthn_rp_id) = sys.argv[1:15]
+(region, log_group, stream, image, bucket, container, t, node_certs, ready_timeout,
+ browser_enabled, browser_port, webauthn_rp_id, browser_audience, party_image) = sys.argv[1:15]
 registry = image.split('/')[0]
-# The coordinator and parties are addressed by IP address and use the self-signed
-# identities from ../ids, so certificate pinning (--cohort-ca-root) is off: an IP
-# address is only accepted with --allow-self-signed-cohort.
-run_coord_args = (
-    '--addr 0.0.0.0 '
-    f'--server-cert /app/ids/pub/coord.crt --server-key /app/ids/priv/coord.der '
-    f'--n {n} --t {t} '
-    f'--initial-mpc-nodes {node_certs} '
+# The identities in ../ids are self-signed, so there is no CA to check them against
+# (--cohort-ca-root). Nodes and clients still pin the coordinator's key, and the
+# coordinator the nodes' and the operator's.
+coord_args = (
+    '--bind-addr 0.0.0.0 --port 31415 '
+    '--server-cert /app/ids/pub/coord.crt --server-key /app/ids/priv/coord.der '
+    f'--t {t} '
+    f'--node-roster {node_certs} '
+    '--operator-certs /app/ids/pub/operator.crt '
     '--allow-self-signed-cohort'
 )
 browser_volume = ''
 if browser_enabled:
-    run_coord_args += (
-        f' --browser-addr 0.0.0.0 --browser-port {browser_port} '
-        '--browser-tls-cert-chain /app/browser-tls/cert-chain.pem '
-        '--browser-tls-key /app/browser-tls/key.pem '
+    coord_args += (
+        f' --browser-bind-addr 0.0.0.0:{browser_port} '
+        '--browser-cert /app/browser-tls/cert-chain.pem '
+        '--browser-key /app/browser-tls/key.pem '
         f'--webauthn-rp-id {webauthn_rp_id} '
-        '--client-cert-dir /app/ids/pub/clients '
-        '--client-credential-id-dir /app/ids/pub/client-credential-ids'
+        f'--browser-audience {browser_audience}'
     )
     browser_volume = '-v /home/ec2-user/browser-tls:/app/browser-tls:ro '
 lines = [
@@ -262,16 +293,27 @@ lines = [
     f'aws s3 cp --only-show-errors --recursive s3://{bucket}/browser-tls/ /home/ec2-user/browser-tls/',
 ] if browser_enabled else []) + [
     f'docker pull {image}',
+    # What the API's Lambdas run here to start and cancel executions (lambdas/coordinator.py).
+    # The coordinator's own image does not contain the stoffel CLI; the parties' does.
+    f'docker pull {party_image}',
+    'cat > /home/ec2-user/coord-ctl <<\'EOF\'',
+    '#!/bin/sh',
+    'exec docker run --rm --network host -v /home/ec2-user/ids:/app/ids:ro '
+    f'--entrypoint /app/stoffel {party_image} coord-ctl \"\$@\" --coordinator 127.0.0.1:31415 '
+    '--coord-cert /app/ids/pub/coord.crt --allow-self-signed-cohort '
+    '--cert /app/ids/pub/operator.crt --key /app/ids/priv/operator.der',
+    'EOF',
+    'chmod 700 /home/ec2-user/coord-ctl',
     f'docker rm -f {container} >/dev/null 2>&1 || true',
     f'docker run -d --name {container} --network host --restart unless-stopped --log-driver awslogs '
     f'--log-opt awslogs-region={region} --log-opt awslogs-group={log_group} --log-opt awslogs-stream={stream} '
     f'-v /home/ec2-user/ids:/app/ids:ro {browser_volume}'
-    f'-e STOFFEL_AUTH_TOKEN=\"{auth_token}\" '
-    f'--entrypoint /app/run-coord {image} {run_coord_args}',
+    f'-e RUST_LOG=info {image} {coord_args}',
     'DEADLINE=\$((\$(date +%s) + ' + ready_timeout + '))',
     'while :; do',
     f'  if docker logs {container} 2>&1 | grep -q \"Listening on\"; then echo \"{container} ready\"; break; fi',
-    f'  if ! docker ps -q -f name={container} | grep -q .; then',
+    # --restart brings a crashing container back, so also look for restarts.
+    f'  if ! docker ps -q -f name={container} | grep -q . || [ \"\$(docker inspect -f {{{{.RestartCount}}}} {container})\" != 0 ]; then',
     f'    echo \"ERROR: {container} exited during startup\" >&2; docker logs {container} 2>&1 | tail -n 100 >&2; exit 1',
     '  fi',
     '  if [ \"\$(date +%s)\" -ge \"\$DEADLINE\" ]; then',
@@ -284,116 +326,9 @@ print('\n'.join(lines))
 " "$@"
 }
 
-echo "Starting coordinator..."
-COORD_SCRIPT=$(mktemp)
-build_coord_script "$REGION" "$LOG_GROUP" "coordinator/$DEPLOY_ID" "$COORD_IMAGE_URI" "$ASSETS_BUCKET" "$AUTH_TOKEN" \
-    "$CONTAINER_NAME" "$NUM_PARTIES" "$THRESHOLD" "$NODE_CERTS" "$READY_TIMEOUT" \
-    "$BROWSER_TLS_ENABLED" "$COORD_BROWSER_PORT" "$WEBAUTHN_RP_ID" > "$COORD_SCRIPT"
-COORD_CMD_ID=$(send_ssm "$COORD_INSTANCE" "$COORD_SCRIPT")
-rm -f "$COORD_SCRIPT"
-wait_ssm "$COORD_INSTANCE" "$COORD_CMD_ID" "coordinator" "$((READY_TIMEOUT + 60))" >/dev/null
-echo "  ready"
-
-# build_party_script <party-id> <bind-port> <rpc-port> <bucket> <certs-snippet> \
-#   <n> <t> <coord-addr> <bootstrap-addr-or-empty> <advertise-ip> <pool-id> \
-#   <burst> <region> <log-group> <stream> <image> <auth-token> <container> <ready-timeout> \
-#   <browser-enabled> <browser-rpc-port> <webauthn-rp-id>
-build_party_script() {
-    python3 -c "
-import sys
-(party_id, bind_port, rpc_port, bucket, certs_snippet, n, t, coord_addr, bootstrap_addr,
- advertise_ip, pool_id, burst, region, log_group, stream, image, auth_token, container, ready_timeout,
- browser_enabled, browser_rpc_port, webauthn_rp_id) = sys.argv[1:23]
-
-leader_args = '--leader' if party_id == '0' else ''
-bootstrap_args = f'--bootstrap {bootstrap_addr}' if bootstrap_addr else ''
-# party0 (the leader/bootnode) advertises its bootstrap listener on
-# bind_port+1000 (10000 for the default 9000 bind port - see the SG's
-# explicit port-10000 rule in app.py), distinct from its own bind port;
-# every other party advertises exactly its bind port. Matches
-# ../stoffel-ec2-cross-region-deployment/standing-deploy.
-advertise_addr = f'{advertise_ip}:{int(bind_port) + 1000}' if party_id == '0' else f'{advertise_ip}:{bind_port}'
-
-run_args = (
-    '--standing-node '
-    '--control-dir /home/ec2-user/standing/control '
-    '--program-dir /home/ec2-user/standing/programs '
-    '--client-cert-dir /app/ids/pub/clients '
-    '--party-cert-dir /home/ec2-user/standing/party-certs '
-    f'--reservoir-burst-capacity {burst} '
-    f'--pool-id {pool_id} '
-    f'--off-chain-coord {coord_addr} '
-    f'--rpc-bind 0.0.0.0:{rpc_port} '
-    # IP-addressed with ../ids' self-signed identities: see run_coord_args above.
-    '--allow-self-signed-cohort '
-    f'{leader_args} {bootstrap_args} '
-    f'--party-id {party_id} '
-    f'--bind 0.0.0.0:{bind_port} '
-    f'--advertise {advertise_addr} '
-    f'--n-parties {n} --threshold {t} '
-    f'--cert /app/ids/pub/nodes/node{party_id}.crt --key /app/ids/priv/nodes/node{party_id}.der '
-    '--preproc-store /home/ec2-user/standing/preproc '
-    '--local-store /home/ec2-user/standing/local/vm.redb'
-)
-browser_volume = ''
-if browser_enabled:
-    run_args += (
-        f' --browser-rpc-bind 0.0.0.0:{browser_rpc_port} '
-        '--browser-tls-cert-chain /app/browser-tls/cert-chain.pem '
-        '--browser-tls-key /app/browser-tls/key.pem '
-        f'--webauthn-rp-id {webauthn_rp_id}'
-    )
-    browser_volume = '-v /home/ec2-user/browser-tls:/app/browser-tls:ro '
-
-registry = image.split('/')[0]
-lines = [
-    'set -e',
-    f'aws ecr get-login-password --region {region} | docker login --username AWS --password-stdin {registry}',
-    'mkdir -p /home/ec2-user/standing/programs /home/ec2-user/standing/preproc /home/ec2-user/standing/local /home/ec2-user/standing/control',
-    'mkdir -p /home/ec2-user/ids',
-    f'aws s3 cp --only-show-errors --recursive s3://{bucket}/ids/ /home/ec2-user/ids/',
-    certs_snippet,
-    # --delete: the party's catalog must mirror S3 exactly. Each standing node
-    # warms a reservoir for every program in --program-dir at startup, and one
-    # failing warm-up takes the whole node down - so a program removed from S3
-    # must not linger on disk.
-    f'aws s3 sync --only-show-errors --delete s3://{bucket}/standing-programs/ /home/ec2-user/standing/programs/',
-] + ([
-    'mkdir -p /home/ec2-user/browser-tls',
-    f'aws s3 cp --only-show-errors --recursive s3://{bucket}/browser-tls/ /home/ec2-user/browser-tls/',
-] if browser_enabled else []) + [
-    f'docker pull {image}',
-    f'docker rm -f {container} >/dev/null 2>&1 || true',
-    f'docker run -d --name {container} --network host --restart unless-stopped --log-driver awslogs '
-    f'--log-opt awslogs-region={region} --log-opt awslogs-group={log_group} --log-opt awslogs-stream={stream} '
-    f'-v /home/ec2-user/standing:/home/ec2-user/standing '
-    f'-v /home/ec2-user/ids:/app/ids:ro {browser_volume}'
-    f'-e STOFFEL_AUTH_TOKEN=\"{auth_token}\" -e RUST_LOG=info -e RUST_BACKTRACE=1 '
-    f'--entrypoint /app/stoffel-run {image} {run_args}',
-    'DEADLINE=\$((\$(date +%s) + ' + ready_timeout + '))',
-    'while :; do',
-    f'  if docker logs {container} 2>&1 | grep -q \"standing node ready:\"; then echo \"{container} ready\"; break; fi',
-    f'  if ! docker ps -q -f name={container} | grep -q .; then',
-    f'    echo \"ERROR: {container} exited during startup\" >&2; docker logs {container} 2>&1 | tail -n 150 >&2; exit 1',
-    '  fi',
-    '  if [ \"\$(date +%s)\" -ge \"\$DEADLINE\" ]; then',
-    f'    echo \"ERROR: {container} did not report ready within {ready_timeout}s\" >&2; docker logs {container} 2>&1 | tail -n 150 >&2; exit 1',
-    '  fi',
-    '  sleep 2',
-    'done',
-]
-print('\n'.join(lines))
-" "$@"
-}
-
-COORD_ADDR="${COORD_PRIVATE_IP}:31415"
-BOOTSTRAP_ADDR="${PARTY0_PRIVATE_IP}:9000"
-
-# Stop every old party container before any new one starts. Each party's start script
-# below only replaces its container after its own downloads and image pull, so without
-# this a new follower can start while the old party0 is still up: it then registers with
-# the old bootnode, which still holds the completed session for this same pool ID and
-# answers with the old mesh at once, and the new bootnode never sees all N parties.
+# Stop every old party before the coordinator restarts and before any new party starts. Each
+# party's start script below only replaces its container after its own downloads and image
+# pull, so without this a new party could join old ones that are about to go away.
 echo "Stopping old party containers..."
 IDX=0
 while [ "$IDX" -le "$LAST_PARTY" ]; do
@@ -413,45 +348,136 @@ while [ "$IDX" -le "$LAST_PARTY" ]; do
     IDX=$((IDX + 1))
 done
 
-# party0 is the leader/bootnode: its own "standing node ready:" line is
-# printed only after every party has registered with it (StoffelVM's
-# discovery/bootnode.rs "Mesh ready" gate), so it must never be launched-
-# then-waited-on before parties 1..N exist. Every party's container is
-# started first; only then do we wait on all of them together.
-echo "Starting party0..."
-PARTY0_SCRIPT=$(mktemp)
-build_party_script "0" "9000" "16180" "$ASSETS_BUCKET" "$(node_certs_snippet)" \
-    "$NUM_PARTIES" "$THRESHOLD" "$COORD_ADDR" "" "$PARTY0_PRIVATE_IP" "$POOL_ID" "$RESERVOIR_BURST_CAPACITY" \
-    "$REGION" "$LOG_GROUP" "party0/$DEPLOY_ID" "$PARTY_IMAGE_URI" "$AUTH_TOKEN" "$CONTAINER_NAME" "$READY_TIMEOUT" \
-    "$BROWSER_TLS_ENABLED" "$PARTY_BROWSER_RPC_BASE_PORT" "$WEBAUTHN_RP_ID" \
-    > "$PARTY0_SCRIPT"
-CMD_ID_0=$(send_ssm "$PARTY_INSTANCE_0" "$PARTY0_SCRIPT")
-rm -f "$PARTY0_SCRIPT"
-echo "  party0 command: $CMD_ID_0"
+echo "Starting coordinator..."
+COORD_SCRIPT=$(mktemp)
+build_coord_script "$REGION" "$LOG_GROUP" "coordinator/$DEPLOY_ID" "$COORD_IMAGE_URI" "$ASSETS_BUCKET" \
+    "$CONTAINER_NAME" "$THRESHOLD" "$NODE_CERTS" "$READY_TIMEOUT" \
+    "$BROWSER_TLS_ENABLED" "$COORD_BROWSER_PORT" "$WEBAUTHN_RP_ID" \
+    "${COORD_PUBLIC_IP}:${COORD_BROWSER_PORT}" "$PARTY_IMAGE_URI" > "$COORD_SCRIPT"
+COORD_CMD_ID=$(send_ssm "$COORD_INSTANCE" "$COORD_SCRIPT")
+rm -f "$COORD_SCRIPT"
+wait_ssm "$COORD_INSTANCE" "$COORD_CMD_ID" "coordinator" "$((READY_TIMEOUT + 60))" >/dev/null
+echo "  ready"
 
-if [ "$LAST_PARTY" -ge 1 ]; then
-    echo "Starting parties 1-${LAST_PARTY}..."
-    IDX=1
-    while [ "$IDX" -le "$LAST_PARTY" ]; do
-        eval "INSTANCE=\$PARTY_INSTANCE_$IDX"
-        PARTY_PRIVATE_IP=$(aws ec2 describe-instances --instance-ids "$INSTANCE" \
-            --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text)
-        BIND_PORT=$((9000 + IDX))
-        RPC_PORT=$((16180 + IDX))
-        BROWSER_RPC_PORT=$((PARTY_BROWSER_RPC_BASE_PORT + IDX))
-        SCRIPT=$(mktemp)
-        build_party_script "$IDX" "$BIND_PORT" "$RPC_PORT" "$ASSETS_BUCKET" "$(node_certs_snippet)" \
-            "$NUM_PARTIES" "$THRESHOLD" "$COORD_ADDR" "$BOOTSTRAP_ADDR" "$PARTY_PRIVATE_IP" "$POOL_ID" "$RESERVOIR_BURST_CAPACITY" \
-            "$REGION" "$LOG_GROUP" "party${IDX}/$DEPLOY_ID" "$PARTY_IMAGE_URI" "$AUTH_TOKEN" "$CONTAINER_NAME" "$READY_TIMEOUT" \
-            "$BROWSER_TLS_ENABLED" "$BROWSER_RPC_PORT" "$WEBAUTHN_RP_ID" \
-            > "$SCRIPT"
-        CMD_ID=$(send_ssm "$INSTANCE" "$SCRIPT")
-        rm -f "$SCRIPT"
-        eval "CMD_ID_$IDX=\$CMD_ID"
-        echo "  party${IDX} command: $CMD_ID"
-        IDX=$((IDX + 1))
-    done
-fi
+# build_party_script <party-id> <bucket> <certs-snippet> <n> <t> <coord-addr> <peers> \
+#   <advertise-ip> <pool-id> <burst> <region> <log-group> <stream> <image> <container> \
+#   <ready-timeout> <browser-enabled> <browser-rpc-port> <webauthn-rp-id> <browser-audience>
+build_party_script() {
+    python3 -c "
+import sys
+(party_id, bucket, certs_snippet, n, t, coord_addr, peers, advertise_ip, pool_id, burst,
+ region, log_group, stream, image, container, ready_timeout,
+ browser_enabled, browser_rpc_port, webauthn_rp_id, browser_audience) = sys.argv[1:21]
+index = int(party_id)
+
+run_args = (
+    'run-node --standing-node '
+    '--program-dir /home/ec2-user/standing/programs '
+    '--client-cert-dir /app/ids/pub/clients '
+    '--party-cert-dir /home/ec2-user/standing/party-certs '
+    f'--reservoir-burst-capacity {burst} '
+    # Elections from web/voting-open take whoever comes first. Only the operator can
+    # submit such an execution.
+    '--allow-open-admission '
+    f'--pool-id {pool_id} '
+    f'--off-chain-coord {coord_addr} '
+    '--coord-cert /app/ids/pub/coord.crt '
+    # Self-signed identities: see coord_args above.
+    '--allow-self-signed-cohort '
+    f'--rpc-bind 0.0.0.0:{16180 + index} '
+    f'--peers {peers} '
+    f'--party-id {party_id} '
+    f'--bind 0.0.0.0:{9000 + index} '
+    f'--advertise {advertise_ip}:{9000 + index} '
+    # Required, but unused here: clients reach a party through --rpc-bind. The security
+    # group keeps it closed.
+    f'--client-bind 0.0.0.0:{9100 + index} '
+    f'--n-parties {n} --threshold {t} '
+    f'--cert /app/ids/pub/nodes/node{party_id}.crt --key /app/ids/priv/nodes/node{party_id}.der '
+    # Not standing/preproc: a node refuses to start on material that an older StoffelVM
+    # wrote there. The two stores belong together - delete both or neither.
+    '--preproc-store /home/ec2-user/standing/preproc-v2 '
+    '--admitted-store /home/ec2-user/standing/admitted '
+    '--local-store /home/ec2-user/standing/local/vm.redb'
+)
+browser_volume = ''
+if browser_enabled:
+    run_args += (
+        f' --browser-rpc-bind 0.0.0.0:{browser_rpc_port} '
+        '--browser-tls-cert-chain /app/browser-tls/cert-chain.pem '
+        '--browser-tls-key /app/browser-tls/key.pem '
+        f'--webauthn-rp-id {webauthn_rp_id} '
+        f'--browser-audience {browser_audience}'
+    )
+    browser_volume = '-v /home/ec2-user/browser-tls:/app/browser-tls:ro '
+
+registry = image.split('/')[0]
+lines = [
+    'set -e',
+    f'aws ecr get-login-password --region {region} | docker login --username AWS --password-stdin {registry}',
+    'mkdir -p /home/ec2-user/standing/programs /home/ec2-user/standing/preproc-v2 /home/ec2-user/standing/admitted /home/ec2-user/standing/local',
+    'mkdir -p /home/ec2-user/ids',
+    # Only the coordinator's instance submits executions, so no party gets the operator's key.
+    f'aws s3 cp --only-show-errors --recursive --exclude priv/operator.der s3://{bucket}/ids/ /home/ec2-user/ids/',
+    certs_snippet,
+    # --delete: the party's catalog must mirror S3 exactly. Each standing node
+    # warms a reservoir for every program in --program-dir at startup, and one
+    # failing warm-up takes the whole node down - so a program removed from S3
+    # must not linger on disk.
+    f'aws s3 sync --only-show-errors --delete s3://{bucket}/standing-programs/ /home/ec2-user/standing/programs/',
+] + ([
+    'mkdir -p /home/ec2-user/browser-tls',
+    f'aws s3 cp --only-show-errors --recursive s3://{bucket}/browser-tls/ /home/ec2-user/browser-tls/',
+] if browser_enabled else []) + [
+    f'docker pull {image}',
+    f'docker rm -f {container} >/dev/null 2>&1 || true',
+    f'docker run -d --name {container} --network host --restart unless-stopped --log-driver awslogs '
+    f'--log-opt awslogs-region={region} --log-opt awslogs-group={log_group} --log-opt awslogs-stream={stream} '
+    f'-v /home/ec2-user/standing:/home/ec2-user/standing '
+    f'-v /home/ec2-user/ids:/app/ids:ro {browser_volume}'
+    f'-e RUST_LOG=info -e RUST_BACKTRACE=1 '
+    f'--entrypoint /app/stoffel {image} {run_args}',
+    'DEADLINE=\$((\$(date +%s) + ' + ready_timeout + '))',
+    'while :; do',
+    f'  if docker logs {container} 2>&1 | grep -q \"standing node ready:\"; then echo \"{container} ready\"; break; fi',
+    # --restart brings a crashing container back, so also look for restarts.
+    f'  if ! docker ps -q -f name={container} | grep -q . || [ \"\$(docker inspect -f {{{{.RestartCount}}}} {container})\" != 0 ]; then',
+    f'    echo \"ERROR: {container} exited during startup\" >&2; docker logs {container} 2>&1 | tail -n 150 >&2; exit 1',
+    '  fi',
+    '  if [ \"\$(date +%s)\" -ge \"\$DEADLINE\" ]; then',
+    f'    echo \"ERROR: {container} did not report ready within {ready_timeout}s\" >&2; docker logs {container} 2>&1 | tail -n 150 >&2; exit 1',
+    '  fi',
+    '  sleep 2',
+    'done',
+]
+print('\n'.join(lines))
+" "$@"
+}
+
+COORD_ADDR="${COORD_PRIVATE_IP}:31415"
+
+# A party reports ready only once it has joined all the others, so start every party before
+# waiting on any of them.
+echo "Starting parties 0-${LAST_PARTY}..."
+IDX=0
+while [ "$IDX" -le "$LAST_PARTY" ]; do
+    eval "INSTANCE=\$PARTY_INSTANCE_$IDX"
+    eval "PARTY_PRIVATE_IP=\$PARTY_PRIVATE_IP_$IDX"
+    eval "PARTY_PUBLIC_IP=\$PARTY_PUBLIC_IP_$IDX"
+    BROWSER_RPC_PORT=$((PARTY_BROWSER_RPC_BASE_PORT + IDX))
+    SCRIPT=$(mktemp)
+    build_party_script "$IDX" "$ASSETS_BUCKET" "$(node_certs_snippet)" \
+        "$NUM_PARTIES" "$THRESHOLD" "$COORD_ADDR" "$(peers_of "$IDX")" "$PARTY_PRIVATE_IP" \
+        "$POOL_ID" "$RESERVOIR_BURST_CAPACITY" \
+        "$REGION" "$LOG_GROUP" "party${IDX}/$DEPLOY_ID" "$PARTY_IMAGE_URI" "$CONTAINER_NAME" "$READY_TIMEOUT" \
+        "$BROWSER_TLS_ENABLED" "$BROWSER_RPC_PORT" "$WEBAUTHN_RP_ID" \
+        "${PARTY_PUBLIC_IP}:${BROWSER_RPC_PORT}" > "$SCRIPT"
+    CMD_ID=$(send_ssm "$INSTANCE" "$SCRIPT")
+    rm -f "$SCRIPT"
+    eval "CMD_ID_$IDX=\$CMD_ID"
+    echo "  party${IDX} command: $CMD_ID"
+    IDX=$((IDX + 1))
+done
 
 echo "  Waiting for parties 0-${LAST_PARTY} to report ready..."
 IDX=0
@@ -460,55 +486,6 @@ while [ "$IDX" -le "$LAST_PARTY" ]; do
     eval "CMD_ID=\$CMD_ID_$IDX"
     wait_ssm "$INSTANCE" "$CMD_ID" "party${IDX}" "$((READY_TIMEOUT + 60))" >/dev/null
     echo "  party${IDX} ready"
-    IDX=$((IDX + 1))
-done
-
-# Self-heals each party's DynamoDB command-sequence counter (party_control.py's `seq`) to
-# match what that party's own local control journal actually expects next. The two are
-# independent stores that can drift: `seq` lives in DynamoDB and outlives any one EC2
-# instance/local-state generation, while StandingNodeControl's cursor (StoffelVM's
-# standing_control.rs load_cursor) is derived purely from this instance's own
-# events/party{N}/*.json files. Whenever a party's local state is fresher than the counter
-# (a replaced instance, a wiped volume, a brand-new deployment reusing an existing table),
-# every future admission gets delivered at a sequence number that party has already moved
-# past waiting for - permanent, silent admission deadlock (no error, no log line - it just
-# never acks). Safe to always run: this is the same journal contiguity guarantee
-# StandingNodeControl itself enforces (see load_cursor in the same file), so a party's
-# events directory is always exactly N contiguous files 1..N with no gaps - counting them
-# directly gives the party's true last-acked sequence, and this only ever runs right after
-# that same party has freshly reported ready, never during an admission in flight.
-#
-# Counting must match load_cursor's own filter exactly: it only recognizes a file whose
-# whole stem parses as a plain u64 (see standing_control.rs - `file_stem()?.parse::<u64>()`),
-# so a bare `*.json` glob overcounts by however many non-numeric event files are also in that
-# directory - specifically the async-<execution-id>-ready.json/-failed.json lifecycle event
-# files StandingNodeControl also writes there (see write_async_event in the same file), which
-# load_cursor correctly skips but a naive glob would not. `[0-9]*.json` matches only the
-# zero-padded numeric sequence files (`{sequence:020}.json`), same as load_cursor.
-echo "  Syncing party control sequence counters to each party's local state..."
-IDX=0
-while [ "$IDX" -le "$LAST_PARTY" ]; do
-    eval "INSTANCE=\$PARTY_INSTANCE_$IDX"
-    SEQ_SCRIPT=$(mktemp)
-    echo "ls /home/ec2-user/standing/control/events/party${IDX}/[0-9]*.json 2>/dev/null | wc -l | tr -d ' '" > "$SEQ_SCRIPT"
-    SEQ_CMD_ID=$(send_ssm "$INSTANCE" "$SEQ_SCRIPT")
-    rm -f "$SEQ_SCRIPT"
-    wait_ssm "$INSTANCE" "$SEQ_CMD_ID" "party${IDX}-seq-sync" 30 >/dev/null
-    LOCAL_SEQ=$(aws ssm get-command-invocation --command-id "$SEQ_CMD_ID" --instance-id "$INSTANCE" \
-        --query 'StandardOutputContent' --output text | tr -d '[:space:]')
-    case "$LOCAL_SEQ" in
-        ''|*[!0-9]*)
-            echo "  WARNING: party${IDX} local sequence count came back non-numeric ('$LOCAL_SEQ') - skipping sync" >&2
-            ;;
-        *)
-            aws dynamodb update-item --table-name "$PARTY_CONTROL_TABLE" \
-                --key "{\"party_id\":{\"S\":\"${IDX}\"}}" \
-                --update-expression "SET seq = :n" \
-                --expression-attribute-values "{\":n\":{\"N\":\"${LOCAL_SEQ}\"}}" \
-                >/dev/null
-            echo "  party${IDX} seq synced to ${LOCAL_SEQ}"
-            ;;
-    esac
     IDX=$((IDX + 1))
 done
 

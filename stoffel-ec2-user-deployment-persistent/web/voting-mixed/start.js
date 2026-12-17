@@ -6,7 +6,7 @@
 // is an ordinary native X.509 identity (ids/pub/clients/<name>.crt). Nothing else needs to
 // know: the parties and the coordinator key every client by its public key, whichever way it
 // authenticates. The browser voters use the unchanged ../voting/index.html, and the native
-// voter runs ./vote-native, which drives stoffel-run's native client against the same
+// voter runs ./vote-native, which drives stoffel's native client against the same
 // execution.
 
 const VOTING_PROGRAM = "voting";

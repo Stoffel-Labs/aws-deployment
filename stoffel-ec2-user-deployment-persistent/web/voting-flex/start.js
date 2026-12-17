@@ -1,5 +1,5 @@
 // Admits a three-voter voting execution in which every seat can be either a browser voter
-// (a registered passkey) or a native voter (an X.509 identity driving stoffel-run), on an AWS
+// (a registered passkey) or a native voter (an X.509 identity driving stoffel), on an AWS
 // stoffel-ec2-user-deployment-persistent mesh, via its self-service API (POST /executions).
 //
 // ../voting-mixed/start.js fixes the split at two browsers and one native client; this page
@@ -59,7 +59,7 @@ function seatBlock(seat) {
       <span>Client</span>
       <select data-role="kind">
         <option value="browser">Browser · registered passkey</option>
-        <option value="native">Native client · stoffel-run</option>
+        <option value="native">Native client · stoffel</option>
       </select>
     </label>
     <label class="text-field" data-role="browser-field">

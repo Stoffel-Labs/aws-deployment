@@ -11,11 +11,10 @@
 # --num-parties/--threshold option.
 #
 # The i-th client (0-indexed) is invoked as:
-#   run-client i "i,i,...,i" i*COUNT --program <program>
-# where "i,i,...,i" repeats i COUNT times (COUNT = --client-input-count,
-# default 1) and the reserved client-index is the start of that client's
-# block of COUNT input slots. COUNT must match the per-client input count the
-# program's manifest declares, or clients will reserve the wrong slots.
+#   run-client i "i,i,...,i" --program <program>
+# where "i,i,...,i" repeats i COUNT times (COUNT = --client-input-count, default 1). Client i
+# takes client slot i, so N and COUNT must match the program's slots and their input counts -
+# ./program-info prints them.
 #
 # Each client's stdout+stderr is timestamped to the millisecond and captured
 # to client-logs/<execution_id>/client<i>.log. Once every client has exited,
@@ -23,8 +22,8 @@
 # (./wait-for-execution, which also archives its logs).
 #
 # Usage: [API_KEY=...] ./run-with-clients <program> <N> [--client-input-count <n>] [--entry <name>] [--operator]
-#   e.g. API_KEY=... ./run-with-clients aes 2
-#   e.g. ./run-with-clients aes 4 --client-input-count 3 --operator
+#   e.g. API_KEY=... ./run-with-clients client-prod 2 --client-input-count 2
+#   e.g. ./run-with-clients voting 3 --operator
 set -e
 
 usage() { echo "Usage: [API_KEY=...] $0 <program> <N> [--client-input-count <n>] [--entry <name>] [--operator]" >&2; exit 1; }
@@ -75,7 +74,7 @@ while [ "$i" -lt "$N" ]; do
         INPUTS="${INPUTS:+$INPUTS,}$i"
         j=$((j + 1))
     done
-    "$DIR/run-client" "$i" "$INPUTS" "$((i * CLIENT_INPUT_COUNT))" --outputs 0 --program "$PROGRAM" \
+    "$DIR/run-client" "$i" "$INPUTS" --program "$PROGRAM" \
         2>&1 | CLIENT_LOG_FILE="$CLIENT_LOG_DIR/client$i.log" perl -MTime::HiRes=gettimeofday -ne '
             BEGIN { open($fh, ">", $ENV{CLIENT_LOG_FILE}) or die $!; $fh->autoflush(1); }
             ($s, $us) = gettimeofday();

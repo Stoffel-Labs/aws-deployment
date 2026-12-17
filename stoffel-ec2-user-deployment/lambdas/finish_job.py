@@ -1,6 +1,6 @@
 """Terminal step for a job: best-effort stops the coordinator's container
-(it never exits on its own, so something has to explicitly stop it - same
-reasoning as the Fargate deployment's orchestrator finally-block) and
+(a one-off coordinator exits by itself after a completed execution, but after
+a failed one it would keep waiting) and
 records the final status/error in DynamoDB.
 
 Invoked either from the normal path (outcome = CheckJobStatus's terminal

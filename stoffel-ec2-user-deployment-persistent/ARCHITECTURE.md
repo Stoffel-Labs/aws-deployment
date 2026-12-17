@@ -21,9 +21,9 @@ Operator                          Users (API key only)
    |                                    |
    |                          POST /executions {program_name, ...}
    |                                    |
-   |                    [Step Functions: AdmitExecution -> poll -> FinishExecution]
+   |                    [submit Lambda -> SSM -> coord-ctl -> coordinator -> parties]
    |                                    |
-   |                          GET /executions/{id}      (status + endpoints)
+   |                          GET /executions/{id}      (status)
    |                          GET /executions/{id}/logs
    |                          POST /executions/{id}/cancel
    |                                    |
@@ -41,9 +41,8 @@ Operator                          Users (API key only)
   DynamoDB lock + SQS FIFO queue, needed there because the container itself
   *was* the job).
 - **Minimal latency from "submit" to "running".** No container launch in
-  the hot path at all - admitting an execution is a small JSON control
-  command written into an already-running process's control directory (a
-  few SSM round trips), not a `docker run`.
+  the parties' path at all - starting an execution is one SSM command on the
+  coordinator's instance, and the coordinator tells the running parties.
 - **Program provenance stays operator-controlled.** Because
   `StandingProgramCatalog::load` freezes the program catalog at container
   startup, letting arbitrary users upload-and-run in one step would mean
@@ -69,9 +68,12 @@ The difference is what runs on them and when:
 - **`./deploy`** (operator, over SSM, any time after) is the only thing
   that ever runs `docker run`/`docker rm -f` against these instances. It
   syncs `ids/` and `standing-programs/` from the assets bucket onto each
-  instance's local disk, then starts the coordinator (`run-coord`, no
-  `--one-off`, stays up) and every party (`stoffel-run --standing-node
-  --control-dir ... --program-dir ...`, `--restart unless-stopped`) fresh.
+  instance's local disk, then starts the coordinator and every party
+  (`stoffel run-node --standing-node --program-dir ...`), both with
+  `--restart unless-stopped`, fresh. The parties get the node roster and
+  every execution from the coordinator, which accepts executions only from
+  the operator identity (`ids/pub/operator.crt`). Certificates are
+  self-signed, so no CA root is checked.
   Mirrors `../stoffel-ec2-cross-region-deployment/standing-deploy`,
   collapsed to a single region.
 - Every container carries `--restart unless-stopped`, so `./stop-nodes` +
@@ -94,10 +96,12 @@ process flag, not infrastructure.
 ### 1. Program catalog: assets bucket + ProgramsTable
 
 `./upload-program` content-addresses a compiled `.stflb` (the same digest
-`StandingProgramCatalog::load` derives, and `stoffel-run
+`StandingProgramCatalog::load` derives, and `stoffel run-node
 --print-program-id` prints), uploads it to
 `s3://<assets-bucket>/standing-programs/<program_id>.stflb`, and registers
-`{name, program_id, staged_at}` in `ProgramsTable`. Neither step touches
+`{name, program_id, client_slots, staged_at}` in `ProgramsTable`
+(`client_slots` is what the coordinator needs to know about the program's
+clients). Neither step touches
 the running mesh - `./deploy` is what syncs the S3 prefix onto every
 party's `--program-dir` and restarts the containers so the new entry in the
 catalog is actually loaded.
@@ -106,78 +110,39 @@ catalog is actually loaded.
 the source of truth for what's *staged*, which may be ahead of what's
 *live* on the mesh if `./deploy` hasn't run since the last upload.
 
-### 2. Submit: one Step Functions execution per request
+### 2. Submit: through the coordinator
 
-`POST /executions` (`lambdas/submit_execution.py`) resolves `program_name`
-→ `program_id` (or accepts a bare `program_id`), builds the client roster,
-generates a random `execution_id`, writes a `PREPARING` row to
-`ExecutionsTable`, and calls `states:StartExecution` directly - no
-queue, no EventBridge Pipe. Every request gets its own independent Standard
-Workflow execution; nothing here waits for any other request. Compare the
-one-off deployment, where `submit_job.py` enqueues onto a FIFO SQS queue
-specifically so the state machine's DynamoDB lock can serialize dequeuing.
+`POST /executions` (`lambdas/submit_execution.py`) resolves `program_name` (or
+a bare `program_id`) in `ProgramsTable`, builds the client list, and submits
+the execution to the coordinator, which picks the execution ID and publishes it
+to the parties. The Lambda then writes a `RUNNING` row under that ID to
+`ExecutionsTable` and returns the ID. All of it happens within the one request;
+there is no queue, lock or background step.
 
-### 3. Admit: AdmitExecution Lambda + party control locks
+The coordinator takes executions only from the operator identity
+(`ids/pub/operator.crt`, see `./generate-operator-id`). `lambdas/coordinator.py`
+runs `stoffel coord-ctl submit` over SSM on the coordinator's instance, through
+the `/home/ec2-user/coord-ctl` wrapper `./deploy` writes there. That instance is
+the only one that gets the operator's private key: it runs the coordinator
+anyway, whereas a party holding it could start and cancel executions.
 
-`lambdas/admit_execution.py` publishes a `prepare` control command (`{
-"operation": "prepare", "admission": {execution_id, program_id, entry,
-clients} }`) to every party and waits for each one's synchronous
-acknowledgement (`StandingControlOutcomeV1::Event` or `::Rejected` - see
-`../StoffelVM/crates/stoffel-vm-runner/src/standing_control.rs`). A
-`Rejected` ack (e.g. the program isn't in that party's live catalog) fails
-the execution with a clear error.
+API keys and the operator key are separate on purpose. Every operator may
+cancel every execution, and the coordinator reads its operator list only at
+startup; API keys can be added and revoked at any time, are rate limited, and
+can cancel only what they submitted.
 
-This is the one place genuine serialization still exists, and it's worth
-being precise about why: StoffelVM's standing control journal requires a
-**strictly contiguous** per-party command sequence (`StandingControlPump`
-errors, fatally to that party's whole control loop, on any gap), and SSM
-Run Command gives no ordering guarantee between commands sent to the same
-instance in quick succession. `lambdas/party_control.py` uses a DynamoDB
-conditional update on `PartyControlTable` to atomically claim a short lease
-*and* hand out the next sequence number in one call, holds that lease only
-for the single SSM round trip needed to deliver the one command (a few
-seconds), and releases it immediately after. **This serializes command
-*delivery* to a given party, not execution *runtime*** - many admitted
-executions still run concurrently; only the act of publishing the next
-control command to a party is one-at-a-time.
+What the coordinator refuses (e.g. the wrong number of clients) comes back as
+HTTP 400 with its reason. `RUNNING` means the coordinator accepted the
+execution; a party can still refuse it afterwards, which shows in `./get-logs`.
 
-### 4. Track: CheckExecutionStatus poll loop
+### 3. Cancel
 
-Same Wait(10s) → LambdaInvoke → Choice shape as the one-off deployment's
-`check_job_status.py`, but polling for a different signal:
-`lambdas/check_execution_status.py` reads each party's async event files
-(`async-<execution_id>-{completed,failed,cancelled}.json`, written by
-`standing_control.rs::write_async_event`) instead of a container's exit
-code, since the container never exits. `RUNNING` until every party reports
-`completed`, `FAILED` if any reports `failed`, `CANCELLED` if any reports
-`cancelled`.
+`POST /executions/{id}/cancel` (`lambdas/cancel_execution.py`) checks that the
+same API key submitted the execution, runs `coord-ctl abort` the same way, and
+records `CANCELLED`. The coordinator tells every party to stop it. An execution
+the coordinator no longer knows is answered with HTTP 409.
 
-### 5. Finish: FinishExecution / HandleFailure
-
-`lambdas/finish_execution.py` is invoked from two places - the normal
-terminal branch of the poll loop, and the shared `HandleFailure` catch path
-for any uncaught error in AdmitExecution/CheckExecutionStatus - both
-ultimately calling the same Lambda with an `outcome`. Whenever that outcome
-isn't `SUCCEEDED`, it best-effort sends a `cancel` control command to every
-party (cheap and safe even for a party where the execution never got past
-admission) before recording the final status, so a partially-admitted or
-abandoned execution doesn't linger in any party's live-execution table.
-Unlike the one-off deployment's `finish_job.py`, there's no container to
-stop and no cluster lock to release - this execution finishing never blocks
-any other execution.
-
-### 6. Cancel: split API/worker Lambdas
-
-`POST /executions/{id}/cancel` needs to reach every party (same
-lease-and-SSM round trip as admission) before it's actually done, which can
-take longer than API Gateway's 29s integration timeout under lock
-contention. `lambdas/cancel_execution.py` splits into `api_handler`
-(records `CANCELLING`, asynchronously invokes the worker, returns 202 -
-all under a second) and `worker_handler` (the actual per-party cancel
-commands + final `CANCELLED` write) as two separate Lambda resources
-sharing one file.
-
-### 7. Read back: status/logs Lambdas
+### 4. Read back: status/logs Lambdas
 
 `GET /executions/{id}` (`get_status.py`) is a plain `ExecutionsTable` read.
 `GET /executions/{id}/logs` (`get_logs.py`) has no per-job log stream to
@@ -186,8 +151,7 @@ finds each node's *current* stream via `DescribeLogStreams`
 latest-by-event-time, then filters by `FilterLogEvents`'
 `startTime`/`endTime` bounded to this execution's `created_at`/`finished_at`
 - a best-effort time window, since concurrently-running executions on the
-same node share that one stream and stoffel-run doesn't tag lines with an
-execution_id. The response also carries `created_at`/`finished_at` back out
+same node share that one stream and not every line names its execution. The response also carries `created_at`/`finished_at` back out
 so the `get-logs` script can name its local archive after the execution's
 own start time rather than fetch time.
 
@@ -201,7 +165,7 @@ finished run, adapted for many concurrently-in-flight executions (hence the
 execution_id suffix, which those single-run-at-a-time deployments don't
 need).
 
-### 8. API Gateway + auth
+### 5. API Gateway + auth
 
 Identical shape to the one-off deployment: one `RestApi`, one default API
 key + usage plan (rate limit 5 rps / burst 10 / 1000 req/day), `POST
@@ -213,40 +177,27 @@ CLI, no redeploy needed - unchanged from the one-off deployment.
 
 ## End-to-end execution lifecycle
 
-1. Operator: `cdk deploy` → `./upload-ids` → `./upload-program aes` →
-   `./deploy`. Mesh is up, `aes` is admissible.
-2. User: `POST /executions {"program_name": "aes", "n_clients": 2}` →
-   `submit_execution.py` resolves `aes` → `program_id`, writes
-   `ExecutionsTable[execution_id].status = PREPARING`, starts a state
-   machine execution, returns `202 {execution_id, status: PREPARING}`.
-3. State machine: `AdmitExecution` publishes `prepare` to every party,
-   waits for acks, writes `status = RUNNING` + `endpoints`.
-4. State machine: `WaitPoll(10s)` → `CheckExecutionStatus` loop until every
-   party's `completed`/`failed`/`cancelled` event appears.
-5. State machine: `FinishExecution` best-effort cancels (if not
-   `SUCCEEDED`) and writes the final status.
-6. User: `GET /executions/{id}` any time for status/endpoints; runs their
-   own MPC client (or `./run-client ... --program aes --execution-id
-   <id>`) against the party/coordinator endpoints once `RUNNING`; `GET
-   /executions/{id}/logs` and `POST /executions/{id}/cancel` as needed.
+1. Operator: `cdk deploy` → `./generate-operator-id` → `./upload-ids ../ids` →
+   `./upload-program client-prod` → `./deploy`. Mesh is up, `client-prod` is
+   runnable.
+2. User: `POST /executions {"program_name": "client-prod", "n_clients": 2}` →
+   the coordinator accepts it, picks its ID and tells the parties → `202
+   {execution_id, status: RUNNING}`.
+3. User: runs their own MPC client (or `./run-client ... --program client-prod
+   --execution-id <id>`) against the endpoints in the web site's `config.json`;
+   `GET /executions/{id}`, `GET /executions/{id}/logs` and `POST
+   /executions/{id}/cancel` as needed.
 
 ## Key design decisions
 
 - **No queue, no cluster lock.** The one-off deployment needs both because
   the container *is* the job. Here the mesh already supports concurrent
-  executions, so the only thing worth serializing is delivering a control
-  command to one party (see "Admit" above) - a few seconds, not a job's
-  entire runtime.
+  executions, and the coordinator takes concurrent submissions.
 - **Program staging is operator-only, deliberately.** Not a limitation of
   what could be built (S3 presign + a content-addressed key would work
   technically), but a product decision: letting any user's upload force a
   mesh-wide restart that interrupts every other in-flight execution isn't
   something a shared multi-tenant deployment should hand to every caller.
-- **DynamoDB conditional updates, not a distributed lock service.** The
-  per-party lease in `party_control.py` reuses the same conditional-write
-  primitive the one-off deployment already used for its (much
-  coarser-grained, now-removed) cluster lock - same mechanism, much smaller
-  scope.
 - **`get-results`/`ping-matrix` don't exist here.** Both depended on the
   one-off deployment's containers pinging peers and printing benchmark
   markers right before exiting - there is no "container exits" event in
@@ -256,9 +207,10 @@ CLI, no redeploy needed - unchanged from the one-off deployment.
 
 | Concern | File |
 |---|---|
-| Infra (VPC, instances, tables, Lambdas, state machine, API) | `app.py` |
-| Standing-control SSM/DynamoDB-lease helpers | `lambdas/party_control.py` |
-| Submit / admit / poll / finish / cancel Lambdas | `lambdas/*.py` |
+| Infra (VPC, instances, tables, Lambdas, API) | `app.py` |
+| Start/abort executions on the coordinator over SSM | `lambdas/coordinator.py` |
+| API Lambdas | `lambdas/*.py` |
+| Create the operator identity | `generate-operator-id` |
 | Start/restart the standing mesh | `deploy` |
 | Stage a program (operator) | `upload-program` |
 | Sync identity certs/keys (operator) | `upload-ids` |

@@ -1,30 +1,16 @@
-"""Cancels an execution.
-
-api_handler (POST /executions/{execution_id}/cancel) records
-status=CANCELLING and immediately hands off to worker_handler - a separate
-Lambda resource built from this same file (see app.py) invoked
-asynchronously - to do the actual best-effort `cancel` control command on
-every party. Splitting it this way means the API response never risks
-running into API Gateway's 29s integration timeout waiting on N parties'
-control-lock-and-SSM round trips (see party_control.py).
-"""
+"""Cancels an execution (POST /executions/{execution_id}/cancel): aborts it on the coordinator
+(see coordinator.py), which tells every node to stop it."""
 import json
 import os
 from datetime import datetime, timezone
 
 import boto3
 
-from party_control import send_cancel_command
+import coordinator
 
 dynamodb = boto3.resource("dynamodb")
-lambda_client = boto3.client("lambda")
 
 EXECUTIONS_TABLE_NAME = os.environ["EXECUTIONS_TABLE_NAME"]
-# Only worker_handler needs this; api_handler's Lambda resource doesn't set
-# it (it only hands off to the worker), so default to empty rather than
-# fail at import time for that resource.
-PARTY_INSTANCE_IDS = os.environ.get("PARTY_INSTANCE_IDS", "").split(",") if os.environ.get("PARTY_INSTANCE_IDS") else []
-WORKER_FUNCTION_NAME = os.environ.get("WORKER_FUNCTION_NAME", "")
 
 executions_table = dynamodb.Table(EXECUTIONS_TABLE_NAME)
 
@@ -35,7 +21,7 @@ def _now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def api_handler(event, context):
+def handler(event, context):
     execution_id = (event.get("pathParameters") or {}).get("execution_id")
     if not execution_id:
         return _response(400, {"error": "execution_id path parameter is required"})
@@ -56,46 +42,22 @@ def api_handler(event, context):
     if item.get("status") in TERMINAL_STATUSES:
         return _response(200, {"execution_id": execution_id, "status": item["status"]})
 
+    try:
+        coordinator.abort(execution_id)
+    except coordinator.Refused as e:
+        # Most likely the coordinator no longer knows it, because it has ended.
+        return _response(409, {"error": str(e)})
+    except coordinator.CoordinatorError as e:
+        print(f"[{execution_id}] cancel failed: {e}", flush=True)
+        return _response(502, {"error": f"could not cancel the execution: {e}"})
+
     executions_table.update_item(
         Key={"execution_id": execution_id},
-        UpdateExpression="SET #status = :status, updated_at = :now",
+        UpdateExpression="SET #status = :status, updated_at = :now, finished_at = :now",
         ExpressionAttributeNames={"#status": "status"},
-        ExpressionAttributeValues={":status": "CANCELLING", ":now": _now()},
+        ExpressionAttributeValues={":status": "CANCELLED", ":now": _now()},
     )
-
-    lambda_client.invoke(
-        FunctionName=WORKER_FUNCTION_NAME,
-        InvocationType="Event",
-        Payload=json.dumps({"execution_id": execution_id}).encode(),
-    )
-
-    return _response(202, {"execution_id": execution_id, "status": "CANCELLING"})
-
-
-def worker_handler(event, context):
-    execution_id = event["execution_id"]
-    print(f"[{execution_id}] cancelling on {len(PARTY_INSTANCE_IDS)} parties...", flush=True)
-    for i, instance_id in enumerate(PARTY_INSTANCE_IDS):
-        try:
-            send_cancel_command(party_id=i, instance_id=instance_id, execution_id=execution_id)
-        except Exception as e:
-            print(f"WARNING: [{execution_id}] cancel on party{i} failed: {e}", flush=True)
-
-    try:
-        # Don't clobber a terminal status admit_execution.py's own fail()
-        # already recorded in the meantime (e.g. admission itself failed
-        # right as this cancel was requested) - first write wins.
-        executions_table.update_item(
-            Key={"execution_id": execution_id},
-            UpdateExpression="SET #status = :status, finished_at = :now",
-            ConditionExpression="attribute_not_exists(finished_at)",
-            ExpressionAttributeNames={"#status": "status"},
-            ExpressionAttributeValues={":status": "CANCELLED", ":now": _now()},
-        )
-    except dynamodb.meta.client.exceptions.ConditionalCheckFailedException:
-        pass
-
-    print(f"[{execution_id}] cancel worker done.", flush=True)
+    return _response(200, {"execution_id": execution_id, "status": "CANCELLED"})
 
 
 def _response(status, payload):

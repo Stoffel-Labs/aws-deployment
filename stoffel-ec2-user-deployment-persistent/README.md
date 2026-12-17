@@ -3,9 +3,9 @@
 Runs a StoffelVM MPC cluster on EC2 instances with a self-service API-key
 layer, same as `../stoffel-ec2-user-deployment` - but the coordinator and
 every party are started **once** and stay running indefinitely
-(`stoffel-run --standing-node`), instead of a fresh container per job.
+(`stoffel run-node --standing-node`), instead of a fresh container per job.
 "Running a program" admits a new *execution* onto the already-running mesh
-via a control command; many executions run concurrently, so there is no
+through the coordinator; many executions run concurrently, so there is no
 cluster-wide job queue or lock. See `app.py`'s docstring for the full
 comparison.
 
@@ -23,7 +23,7 @@ Users can only ask to *run* a program the operator has already staged (`GET
 ## Setup
 
 1. Load the submodules: `git submodule update --init --recursive`.
-2. Build the `stoffel-run` binary: `cd StoffelVM && cargo build --release`.
+2. Build the `stoffel` binary: `cd StoffelVM && cargo build --release`.
 3. Build the MPC programs used by the deployments below: `./build-programs`
    (compiles everything under `src/` into `.stflb` bytecode in `programs/`).
 
@@ -33,10 +33,11 @@ New programs can be added by creating `*.stfl` and `Stoffel.toml` files under a 
 
 The coordinator, the parties and native clients (`run-client`, `vote-native`) are
 addressed by IP address and use the self-signed identities from `../ids`, so they
-all run with `--allow-self-signed-cohort`: TLS encrypts every connection but does
-not authenticate the peer. Pinning a cohort CA root (`--cohort-ca-root`) requires
+all run with `--allow-self-signed-cohort`: no CA vouches for a certificate. Nodes
+and clients still check the coordinator's key against `ids/pub/coord.crt`, and the
+nodes' keys against the roster it serves. Pinning a cohort CA root (`--cohort-ca-root`) requires
 addressing the coordinator and parties by the DNS names their certificates carry;
-stoffel-run accepts IP addresses only when self-signed certificates are allowed.
+the `stoffel` CLI accepts IP addresses only when self-signed certificates are allowed.
 See StoffelVM's README, "Cohort CA root and endpoint addressing".
 
 ## Operator workflow
@@ -44,8 +45,9 @@ See StoffelVM's README, "Cohort CA root and endpoint addressing".
 ```sh
 cd stoffel-ec2-user-deployment-persistent
 cdk deploy                              # provisions instances - no container runs yet
+./generate-operator-id                  # once: the identity that may start executions
 ./upload-ids ../ids                     # sync identity certs/keys to the assets bucket
-./upload-program aes                    # stage a program (looks for ../programs/aes.stflb), registers it as "aes"
+./upload-program client-prod            # stage a program (looks for ../programs/client-prod.stflb)
 ./deploy                                # start the standing coordinator + every party
 ./add-api-key <username>                # hand out an API key (repeatable, no redeploy needed)
 ```
@@ -68,26 +70,23 @@ need to set it if pointing at a different deployment:
 
 ```sh
 API_KEY=<api-key-value> ./list-programs
-API_KEY=<api-key-value> ./run-program aes --n-clients 2
+API_KEY=<api-key-value> ./run-program client-prod --n-clients 2
 ```
 
-`run-program` submits the execution, prints a message every 3s while it's
-`PREPARING`, then exits once it's `RUNNING` (printing the party/coordinator
-endpoints and writing `client-env.sh`) or reaches a terminal state before
-ever running. There is no `--num-parties`/`--threshold`/`--backend`/`--curve`
+`run-program` submits the execution, prints its status and writes `client-env.sh`
+(the coordinator and party addresses). There is no `--num-parties`/`--threshold`/`--backend`/`--curve`
 choice per run - those are fixed by whatever `./deploy` last used, not
 something each execution can pick.
 
-Execution status values: `PREPARING` → `RUNNING` → `SUCCEEDED` | `FAILED` |
-`CANCELLED`. More scripts cover what happens after `run-program` exits at
-`RUNNING`:
+An execution is `RUNNING` once the coordinator has accepted it, and `CANCELLED`
+if it is cancelled. Nothing records yet that an execution finished. More scripts:
 
 ```sh
 ./get-execution-status <execution_id>   # one-shot status check
-./wait-for-execution <execution_id>     # polls every 5s, printing each status,
-                                         # until it reaches a terminal state
+./wait-for-execution <execution_id>     # polls every 5s until the status is final,
+                                         # so for now until it is cancelled
 ./get-logs <execution_id>               # fetch coordinator/party logs, readable format
-./cancel-execution <execution_id>       # cancel a still-preparing or running execution
+./cancel-execution <execution_id>       # cancel a running execution
 ```
 
 `get-logs` is best-effort: the coordinator/party containers log continuously
@@ -112,7 +111,7 @@ or re-archiving a specific execution on demand.
 
 Once `RUNNING`, run your own MPC client against the endpoints, or use
 `./run-client <client_id> <inputs> --program <name>` (needs the matching
-local `.stflb` and `../StoffelVM/target/release/stoffel-run` built).
+local `.stflb` and `../StoffelVM/target/release/stoffel` built).
 
 To do both steps in one go, `./run-with-clients <program> <N>
 [--client-input-count <n>] [--operator]` admits an execution for N clients
@@ -122,14 +121,14 @@ logs in `client-logs/<execution_id>/client<i>.log`), and, if `API_KEY` is
 set, waits for the execution to finish:
 
 ```sh
-API_KEY=<api-key-value> ./run-with-clients aes 2
+API_KEY=<api-key-value> ./run-with-clients client-prod 2 --client-input-count 2
 ```
 
 ## Full Example
 
-This example runs the AES program that is in the `src` directory. We assume
+This example runs the `client-prod` program that is in the `src` directory. We assume
 you have cloned the repository and are in the root directory, and that the
-operator steps above (`cdk deploy`, `./upload-ids`, `./upload-program aes`,
+operator steps above (`cdk deploy`, `./upload-ids`, `./upload-program client-prod`,
 `./deploy`) have already been done.
 
 ```sh
@@ -140,8 +139,9 @@ cd ..
 ./build-programs
 cd stoffel-ec2-user-deployment-persistent
 export API_KEY=<api-key-value>
-./run-program aes --n-clients 2       # prints execution ID, writes client-env.sh
-./run-client 0 "1 2 3" --program aes
+./run-program client-prod --n-clients 2   # prints execution ID, writes client-env.sh
+./run-client 0 1,2 --program client-prod &
+./run-client 1 3,4 --program client-prod
 ./wait-for-execution <execution_id>
 ./get-logs <execution_id>
 ```
@@ -182,7 +182,7 @@ clients, and send the resulting link (or QR code) to them.
 ### Mixed voting: browser and native clients in one execution
 
 `/voting-mixed/start.html` runs the same `voting` program, but only voters 1 and 2
-vote in a browser; voter 3 votes with the native `stoffel-run` client. The
+vote in a browser; voter 3 votes with the native `stoffel` client. The
 operator page admits one execution whose roster mixes both kinds of identity:
 two registered passkeys (seats 0 and 1) and a native X.509 identity from `ids/`
 (seat 2, `client0` by default). The coordinator and the parties key every client by
@@ -197,7 +197,7 @@ The operator page shows the native voter's command once the election runs:
 ```
 
 `vote-native` reads the mesh's addresses from the site's `config.json`, so it needs
-no API key or `client-env.sh`, only `../StoffelVM/target/release/stoffel-run`,
+no API key or `client-env.sh`, only `../StoffelVM/target/release/stoffel`,
 `../programs/voting.stflb` (`./build-programs`) and the identity's files in `../ids`.
 It submits the vote, waits for the other two voters and prints the tally, which all
 three voters receive.
@@ -233,7 +233,7 @@ native client, in any mix. The parties wait until all three seats are taken.
   There is no passkey prompt: the tab generates its own key, which becomes the
   voter's identity and takes the next free seat. The key is kept in the browser's
   site data, so a reload keeps the seat. `&slot=<n>` asks for a particular seat.
-- **Native voters** run `./vote-native` with `--open`. `stoffel-run` generates a
+- **Native voters** run `./vote-native` with `--open`. The client generates a
   fresh identity and takes the next free seat, or `--seat <n>`:
 
   ```sh

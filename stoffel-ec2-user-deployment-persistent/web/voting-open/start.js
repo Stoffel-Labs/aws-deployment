@@ -5,7 +5,7 @@
 // or a native voter, in any mix. Unlike it, nobody is chosen here: an open execution names no
 // identities. Every seat goes to whichever voter joins first - a browser opening the vote link
 // (../voting/index.html?admission=open, which binds the tab's own session key, no passkey) or
-// a native voter running ./vote-native --open (stoffel-run with a freshly generated identity).
+// a native voter running ./vote-native --open (stoffel with a freshly generated identity).
 // The parties wait until all three seats are bound before the tally can run.
 
 const VOTING_PROGRAM = "voting";

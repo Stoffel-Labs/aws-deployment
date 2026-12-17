@@ -1,0 +1,33 @@
+#!/bin/sh
+# Create the operator identity: the one certificate the coordinator accepts executions from.
+# Writes ../ids/pub/operator.crt and ../ids/priv/operator.der, self-signed like the other
+# identities in ../ids. Run once, then ./upload-ids ../ids and ./deploy.
+#
+# Whoever holds operator.der can start and abort executions on the mesh. ./deploy copies
+# it to the coordinator's instance, where the API uses it, and to no party.
+#
+# Usage: ./generate-operator-id [--force]
+set -e
+
+IDS="$(cd "$(dirname "$0")/../ids" && pwd)"
+CERT="$IDS/pub/operator.crt"
+KEY="$IDS/priv/operator.der"
+
+if [ "$1" != "--force" ] && { [ -e "$CERT" ] || [ -e "$KEY" ]; }; then
+    echo "ERROR: an operator identity already exists in $IDS (--force replaces it)" >&2
+    exit 1
+fi
+
+umask 077
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
+    -subj "/CN=operator" -addext "subjectAltName=DNS:operator" \
+    -keyout "$TMP/key.pem" -out "$TMP/cert.pem" 2>/dev/null
+openssl x509 -in "$TMP/cert.pem" -outform DER -out "$TMP/operator.crt"
+openssl pkcs8 -topk8 -nocrypt -in "$TMP/key.pem" -outform DER -out "$TMP/operator.der"
+mv "$TMP/operator.der" "$KEY"
+mv "$TMP/operator.crt" "$CERT"
+chmod 644 "$CERT"
+echo "Created $CERT and $KEY"
+echo "Next: ./upload-ids ../ids, then ./deploy"

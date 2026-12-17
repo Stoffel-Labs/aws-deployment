@@ -19,9 +19,7 @@ DEFAULTS = {
     "threshold": "1",
     "backend": "honeybadger",
     "curve": "bls12-381",
-    "n_inputs": "",
-    "n_input_clients": "",
-    "client_input_count": "",
+    "n_clients": "",
 }
 
 
@@ -36,8 +34,7 @@ def handler(event, context):
         return _response(400, {"error": "program_key is required (obtained from POST /programs/presign)"})
 
     job = dict(DEFAULTS)
-    for field in ("num_parties", "threshold", "backend", "curve", "n_inputs",
-                  "n_input_clients", "client_input_count"):
+    for field in DEFAULTS:
         if field in body:
             job[field] = str(body[field])
 

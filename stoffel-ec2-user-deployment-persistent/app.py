@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import os
+import subprocess
 from dataclasses import dataclass
 
 import aws_cdk as cdk
@@ -50,11 +51,34 @@ STOFFEL_VM_DIR = os.path.abspath(
 )
 
 
+# The identities ./upload-ids uploads.
+IDS_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ids")
+)
+
+
+def node_public_key(party: int) -> str:
+    """The P-256 public key of one node's certificate, as an uncompressed point in hex."""
+    cert = os.path.join(IDS_DIR, "pub", "nodes", f"node{party}.crt")
+    pem = subprocess.run(
+        ["openssl", "x509", "-inform", "DER", "-in", cert, "-noout", "-pubkey"],
+        check=True, capture_output=True,
+    ).stdout
+    spki = subprocess.run(
+        ["openssl", "pkey", "-pubin", "-outform", "DER"],
+        input=pem, check=True, capture_output=True,
+    ).stdout
+    point = spki[-65:]
+    if len(spki) != 91 or point[0] != 4:
+        raise ValueError(f"{cert} does not hold a P-256 key")
+    return point.hex()
+
+
 class StoffelEc2UserDeploymentPersistentStack(Stack):
     """
     User-facing StoffelVM MPC deployment on long-lived EC2 instances running
-    stoffel-run in *standing* mode - see ../StoffelVM's
-    StandingProgramCatalog / standing_control.rs and
+    `stoffel run-node` in *standing* mode - see ../StoffelVM's
+    StandingProgramCatalog and
     ../stoffel-docker-compose-persistent's README for the underlying
     concept. This is the standing-node counterpart of
     ../stoffel-ec2-user-deployment (the "one-off" deployment): both give
@@ -63,17 +87,17 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
     program" actually restarts:
 
       - stoffel-ec2-user-deployment: every job gets a fresh `docker run` of
-        stoffel-run/run-coord that exits when the job finishes - only one
+        node and coordinator containers that exit when the job finishes - only one
         job's coordinator+parties run at a time (a DynamoDB lock + FIFO SQS
         queue serialize submissions), because the container itself IS the
         job.
       - This deployment: the coordinator + every party are started ONCE by
         the operator (./deploy) and stay running indefinitely, using
-        stoffel-run's `--standing-node` control plane
+        `stoffel run-node --standing-node`
         (../stoffel-ec2-cross-region-deployment/standing-deploy applies the
         same idea across regions; this stack mirrors it for a single
         region). "Running a program" becomes admitting a fresh *execution*
-        onto the already-running mesh via a control command, not restarting
+        onto the already-running mesh through the coordinator, not restarting
         any container - so many executions run concurrently, and there is
         no cluster-wide queue or lock for job execution.
 
@@ -91,15 +115,11 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
     API users can only ask to *run* an already-staged program (GET
     /programs to discover what's staged, POST /executions to run one).
 
-    Admitting an execution still requires serializing *delivery* of control
-    commands to each party (StoffelVM's standing control journal requires a
-    strictly contiguous per-party sequence number - see
-    lambdas/party_control.py for why AWS SSM Run Command alone can't
-    guarantee that under concurrent requests), but that serialization is
-    per-party and held only for the few seconds of one SSM round trip, not
-    for an execution's entire runtime - a fundamentally smaller and
-    shorter-lived form of contention than the one-off deployment's
-    whole-cluster job lock.
+    Only the coordinator starts and cancels executions, and it takes both requests only from
+    the operator identity. The API's Lambdas therefore run `stoffel coord-ctl` on the
+    coordinator's instance over SSM (lambdas/coordinator.py), where ./deploy puts the
+    operator's key; the parties hear about executions from the coordinator. API keys decide
+    who may ask the API to do so.
 
     CDK context (pass via --context key=value):
       auth_token   - STOFFEL_AUTH_TOKEN, baked into every instance's
@@ -212,9 +232,13 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
         party_image_uri = self.node.try_get_context("party_image_uri")
         coord_image = self._existing_image("CoordImageRepo", coord_image_uri) if coord_image_uri else ecr_assets.DockerImageAsset(
             self, "CoordImage",
-            directory="../stoffel-mpc-coordinator",
+            # StoffelVM's coordinator program, not the coordinator repo's run-coord: that one
+            # has to register an execution when it starts, while this one waits for the
+            # operator to submit them.
+            directory="../StoffelVM",
             platform=ecr_assets.Platform.LINUX_ARM64,
-            file="Dockerfile.benchmark",
+            file="docker/coordinator.Dockerfile",
+            build_contexts={"coordinator": COORDINATOR_DIR},
         )
         party_image = self._existing_image("PartyImageRepo", party_image_uri) if party_image_uri else ecr_assets.DockerImageAsset(
             self, "PartyImage",
@@ -232,6 +256,8 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
         assets_bucket = self._add_assets_bucket()
 
         coord_instance, coord_eip = self._add_coordinator(vpc, sg, log_group, coord_image, auth_token, assets_bucket)
+        # The `stoffel` CLI that submits executions there (./deploy's coord-ctl) is in this image.
+        party_image.repository.grant_pull(coord_instance.role)
         parties = [
             self._add_party(i, vpc, sg, log_group, party_image, auth_token, assets_bucket)
             for i in range(num_parties)
@@ -252,13 +278,9 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
 
         # ------------------------------------------------------------------ #
         # User-facing layer: program catalog + execution tracking tables,   #
-        # orchestration Lambdas, state machine, API.                        #
+        # Lambdas, API.                                                     #
         # ------------------------------------------------------------------ #
-        programs_table, executions_table, party_control_table, client_registrations_table = self._add_tables()
-
-        admit_execution_fn = self._add_orchestration_lambdas(
-            executions_table, party_control_table, parties, assets_bucket,
-        )
+        programs_table, executions_table, client_registrations_table = self._add_tables()
 
         # Created before _add_api (rather than as part of one _add_web_site call, like
         # before) purely so its domain name - this system's WebAuthn RP ID, same value
@@ -270,8 +292,8 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
         webauthn_rp_id = web_distribution.distribution_domain_name
 
         api, api_key, usage_plan = self._add_api(
-            programs_table, executions_table, party_control_table, client_registrations_table,
-            log_group, admit_execution_fn, parties, webauthn_rp_id,
+            programs_table, executions_table, client_registrations_table,
+            log_group, coord_instance, parties, webauthn_rp_id,
         )
 
         # Every node's address is an Elastic IP fixed at `cdk deploy` time
@@ -288,7 +310,10 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
             endpoints[f"party{i}"] = f"{eip.attr_public_ip}:{16180 + i}"
             endpoints[f"party{i}_browser"] = f"{eip.attr_public_ip}:{18180 + i}"
 
-        self._add_web_deployment(web_bucket, web_distribution, api.url, endpoints)
+        # Browsers accept an output only if one of these keys signed it, so the site itself
+        # has to name them. Replacing ../ids needs a `cdk deploy` as well as ./upload-ids.
+        node_public_keys = [node_public_key(i) for i in range(num_parties)]
+        self._add_web_deployment(web_bucket, web_distribution, api.url, endpoints, node_public_keys)
 
         CfnOutput(self, "AssetsBucketName", value=assets_bucket.bucket_name)
         CfnOutput(self, "WebUrl", value=f"https://{web_distribution.distribution_domain_name}")
@@ -299,16 +324,6 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
         CfnOutput(self, "ProgramsS3Uri", value=f"s3://{assets_bucket.bucket_name}/standing-programs/")
         CfnOutput(self, "ProgramsTableName", value=programs_table.table_name)
         CfnOutput(self, "ExecutionsTableName", value=executions_table.table_name)
-        # Read by ./deploy to self-heal each party's DynamoDB command-sequence counter to
-        # match its actual local control journal right after that party reports ready - see
-        # the sync step after wait_ssm below for why this is needed (party_control.py's `seq`
-        # is a standalone counter that outlives any one EC2 instance/local-state generation,
-        # while StandingNodeControl's own cursor - StoffelVM's standing_control.rs load_cursor
-        # - is derived purely from that instance's local events/party{N}/ directory; the two
-        # can drift apart whenever a party's local state is fresher than the counter, which
-        # wedges admission forever since every future command is delivered at a sequence
-        # number no party is still waiting for).
-        CfnOutput(self, "PartyControlTableName", value=party_control_table.table_name)
         CfnOutput(self, "ClientRegistrationsTableName", value=client_registrations_table.table_name)
         CfnOutput(self, "ApiUrl", value=api.url)
         # Read by ./add-api-key to create a dedicated per-key usage plan (rate limits apply
@@ -382,8 +397,8 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
             # cached_in_context pins the AMI ID in cdk.context.json at first
             # synth. Without it CloudFormation re-resolves the "latest AL2023"
             # SSM parameter on every deploy, so the first `cdk deploy` after
-            # AWS publishes a new AMI silently replaces every instance (fresh
-            # control journals, wiped standing state) - invisible in `cdk
+            # AWS publishes a new AMI silently replaces every instance (wiped
+            # standing state) - invisible in `cdk
             # diff`, since the template itself doesn't change. To move to a
             # newer AMI deliberately: `npx cdk context --reset <key>`.
             machine_image=ec2.MachineImage.latest_amazon_linux2023(
@@ -394,15 +409,15 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
             security_group=sg,
             associate_public_ip_address=True,
             # SSM Run Command is how ./deploy starts this instance's
-            # container, and how the orchestration Lambdas drive party
-            # control commands - no SSH key needed anywhere in this stack.
+            # container, and how the API's Lambdas submit and cancel
+            # executions - no SSH key needed anywhere in this stack.
             ssm_session_permissions=True,
         )
         image.repository.grant_pull(instance.role)
         log_group.grant_write(instance.role)
         # ./deploy's build_coord_script does `aws s3 cp --recursive
         # s3://<bucket>/ids/ ...` on this instance too (the coordinator
-        # needs the roster's public certs for --initial-mpc-nodes, plus its
+        # needs the roster's public certs for --node-roster, plus its
         # own cert/key) - same reasoning as _add_party's grant below.
         assets_bucket.grant_read(instance.role)
         self._base_user_data(instance, image, auth_token)
@@ -458,11 +473,7 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
             # uploads bucket, nothing ever PUTs to this bucket directly from
             # a browser/API caller - ids/ and standing-programs/ are staged
             # exclusively by the operator via the AWS CLI (./upload-ids,
-            # ./upload-program). Staged programs and ids are long-lived;
-            # only control-payloads/ (admission payloads too large to inline
-            # in an SSM command - see lambdas/party_control.py) is
-            # transient, read once by each party right after upload.
-            lifecycle_rules=[s3.LifecycleRule(prefix="control-payloads/", expiration=Duration.days(1))],
+            # ./upload-program).
         )
 
     def _add_web_distribution(self) -> tuple[s3.Bucket, cloudfront.Distribution]:
@@ -497,6 +508,7 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
 
     def _add_web_deployment(
         self, bucket: s3.Bucket, distribution: cloudfront.Distribution, api_url: str, endpoints: dict,
+        node_public_keys: list[str],
     ) -> None:
         # Hosts the static web/ folder, one directory per browser example
         # plus what they have in common:
@@ -533,8 +545,7 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
         # endpoints (coordinator/party addresses) rides along too - those
         # are Elastic IPs fixed at `cdk deploy` time, identical for every
         # execution, so there is no reason to fetch them per-execution from
-        # admission's response the way this used to work (see
-        # admit_execution.py) - they're public IPs already handed to anyone
+        # the submission's response - they're public IPs already handed to anyone
         # who ever admits an execution today, not a secret either way.
         #
         # shared/stoffel-browser-client.js needs a fourth thing web/ doesn't
@@ -556,7 +567,9 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
         skip_wasm_build = bool(self.node.try_get_context("skip_wasm_build"))
         sources = [
             s3_deployment.Source.asset("./web"),
-            s3_deployment.Source.json_data("shared/config.json", {"apiUrl": api_url, "endpoints": endpoints}),
+            s3_deployment.Source.json_data("shared/config.json", {
+                "apiUrl": api_url, "endpoints": endpoints, "nodePublicKeys": node_public_keys,
+            }),
         ]
         if not skip_wasm_build:
             sources.append(s3_deployment.Source.asset(
@@ -592,17 +605,6 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
             removal_policy=RemovalPolicy.DESTROY,
         )
-        # One item per deployed party (party_id "0".."N-1", created lazily on
-        # first use). Each item's `seq` is that party's next standing-control
-        # command sequence number, and `lock_holder`/`lock_expires_at` is a
-        # short-lived lease serializing *delivery* of that command over SSM -
-        # see lambdas/party_control.py for why both are needed together.
-        party_control_table = dynamodb.Table(
-            self, "PartyControlTable",
-            partition_key=dynamodb.Attribute(name="party_id", type=dynamodb.AttributeType.STRING),
-            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-            removal_policy=RemovalPolicy.DESTROY,
-        )
         # One row per operator-issued registration link (token -> {client_name, label,
         # created_at}, written directly by ./generate-registration-link - no Lambda in that
         # write path, same pattern as ProgramsTable/./upload-program). register_client.py
@@ -615,25 +617,18 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
             removal_policy=RemovalPolicy.DESTROY,
         )
-        return programs_table, executions_table, party_control_table, client_registrations_table
+        return programs_table, executions_table, client_registrations_table
 
-    # ---------------------------------------------------------------------- #
-    # Orchestration: Lambda functions admitting/tracking executions on the  #
-    # standing mesh above via its control plane, driven over SSM Run        #
-    # Command - in place of the one-off deployment's docker-run-per-job.    #
-    # ---------------------------------------------------------------------- #
-
-    def _party_instance_arns(self, parties: list) -> list:
-        return [
-            f"arn:{self.partition}:ec2:{self.region}:{self.account}:instance/{p[0].instance_id}"
-            for p in parties
-        ]
-
-    def _grant_ssm(self, fn: _lambda.Function, parties: list):
-        document_arn = f"arn:{self.partition}:ssm:{self.region}::document/AWS-RunShellScript"
+    def _grant_coord_ctl(self, fn: _lambda.Function, coord_instance: ec2.Instance):
+        # lambdas/coordinator.py: run the coord-ctl wrapper on the coordinator's instance, which
+        # holds the operator's key. No Lambda can reach a party.
+        fn.add_environment("COORD_INSTANCE_ID", coord_instance.instance_id)
         fn.add_to_role_policy(iam.PolicyStatement(
             actions=["ssm:SendCommand"],
-            resources=self._party_instance_arns(parties) + [document_arn],
+            resources=[
+                f"arn:{self.partition}:ec2:{self.region}:{self.account}:instance/{coord_instance.instance_id}",
+                f"arn:{self.partition}:ssm:{self.region}::document/AWS-RunShellScript",
+            ],
         ))
         # GetCommandInvocation doesn't support resource-level scoping.
         fn.add_to_role_policy(iam.PolicyStatement(
@@ -641,69 +636,13 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
             resources=["*"],
         ))
 
-    def _add_orchestration_lambdas(
-        self,
-        executions_table: dynamodb.Table,
-        party_control_table: dynamodb.Table,
-        parties: list,
-        assets_bucket: s3.Bucket,
-    ):
-        # Admission is the only orchestration step: it publishes `prepare` to
-        # every party and records RUNNING/FAILED on the execution itself
-        # (see admit_execution.py's own update_execution/fail helpers) - there
-        # is no separate status-polling/cleanup step. The standing mesh's own
-        # round-quorum (tolerates up to t missing/crashed parties) and the
-        # coordinator's lazy retirement-on-capacity-pressure eviction already
-        # handle an execution nobody ever finishes without any help from
-        # here; nothing reads a terminal SUCCEEDED/FAILED-after-admission
-        # status once RUNNING (voters talk to the coordinator/parties
-        # directly - see app.js - and start.js stops polling once RUNNING).
-        # No coordinator/party IPs in its environment either - see
-        # admit_execution.py's docstring for where those come from instead.
-        admit_execution_fn = _lambda.Function(
-            self, "AdmitExecutionFn",
-            runtime=_lambda.Runtime.PYTHON_3_12,
-            handler="admit_execution.handler",
-            code=_lambda.Code.from_asset("lambdas"),
-            environment={
-                "EXECUTIONS_TABLE_NAME": executions_table.table_name,
-                "PARTY_CONTROL_TABLE_NAME": party_control_table.table_name,
-                "PARTY_INSTANCE_IDS": ",".join(p[0].instance_id for p in parties),
-                "ASSETS_BUCKET_NAME": assets_bucket.bucket_name,
-            },
-            timeout=Duration.seconds(120),
-            memory_size=256,
-        )
-        executions_table.grant_read_write_data(admit_execution_fn)
-        party_control_table.grant_read_write_data(admit_execution_fn)
-        self._grant_ssm(admit_execution_fn, parties)
-        # Large admission payloads (big client rosters) are staged here and
-        # fetched by each party with its existing read grant on the bucket.
-        assets_bucket.grant_put(admit_execution_fn, "control-payloads/*")
-        # submit_execution_fn invokes this asynchronously (InvocationType=
-        # "Event") - by default AWS Lambda itself silently retries a failed
-        # async invocation up to twice more, replaying the exact same
-        # execution_id. Admission is not safe to replay: whichever parties
-        # already succeeded have marked that execution_id retired (see
-        # StoffelVM's standing_control.rs dispatch_command/Prepare), so a
-        # Lambda-initiated retry either fails loudly with a confusing
-        # "execution is retired" error (if the first attempt fully
-        # succeeded) or corrupts the FAILED status already recorded in
-        # DynamoDB with a second, unrelated attempt. A genuine failure
-        # should surface once, not get silently replayed minutes later
-        # against a mesh that has already moved on.
-        admit_execution_fn.configure_async_invoke(retry_attempts=0)
-
-        return admit_execution_fn
-
     def _add_api(
         self,
         programs_table: dynamodb.Table,
         executions_table: dynamodb.Table,
-        party_control_table: dynamodb.Table,
         client_registrations_table: dynamodb.Table,
         log_group: logs.LogGroup,
-        admit_execution_fn: _lambda.Function,
+        coord_instance: ec2.Instance,
         parties: list,
         webauthn_rp_id: str,
     ):
@@ -715,13 +654,14 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
             environment={
                 "EXECUTIONS_TABLE_NAME": executions_table.table_name,
                 "PROGRAMS_TABLE_NAME": programs_table.table_name,
-                "ADMIT_EXECUTION_FUNCTION_NAME": admit_execution_fn.function_name,
             },
-            timeout=Duration.seconds(10),
+            # API Gateway gives up after 29s.
+            timeout=Duration.seconds(29),
+            memory_size=256,
         )
         executions_table.grant_write_data(submit_fn)
         programs_table.grant_read_data(submit_fn)
-        admit_execution_fn.grant_invoke(submit_fn)
+        self._grant_coord_ctl(submit_fn, coord_instance)
 
         status_fn = _lambda.Function(
             self, "GetExecutionStatusFn",
@@ -768,48 +708,17 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
         )
         client_registrations_table.grant_read_data(list_client_registrations_fn)
 
-        cancel_common_env = {
-            "EXECUTIONS_TABLE_NAME": executions_table.table_name,
-            "PARTY_CONTROL_TABLE_NAME": party_control_table.table_name,
-            "PARTY_INSTANCE_IDS": ",".join(p[0].instance_id for p in parties),
-        }
-        cancel_worker_fn = _lambda.Function(
-            self, "CancelExecutionWorkerFn",
+        cancel_fn = _lambda.Function(
+            self, "CancelExecutionFn",
             runtime=_lambda.Runtime.PYTHON_3_12,
-            handler="cancel_execution.worker_handler",
+            handler="cancel_execution.handler",
             code=_lambda.Code.from_asset("lambdas"),
-            environment=cancel_common_env,
-            timeout=Duration.seconds(60),
+            environment={"EXECUTIONS_TABLE_NAME": executions_table.table_name},
+            timeout=Duration.seconds(29),
             memory_size=256,
         )
-        executions_table.grant_read_write_data(cancel_worker_fn)
-        party_control_table.grant_read_write_data(cancel_worker_fn)
-        self._grant_ssm(cancel_worker_fn, parties)
-
-        # Split into api_handler (fast: validate + hand off) and
-        # worker_handler (the actual per-party SSM round trips) as two
-        # separate Lambda resources sharing lambdas/cancel_execution.py, so
-        # the API response never risks API Gateway's 29s integration
-        # timeout waiting on N parties' control locks - see that file.
-        cancel_api_fn = _lambda.Function(
-            self, "CancelExecutionApiFn",
-            runtime=_lambda.Runtime.PYTHON_3_12,
-            handler="cancel_execution.api_handler",
-            code=_lambda.Code.from_asset("lambdas"),
-            environment={
-                "EXECUTIONS_TABLE_NAME": executions_table.table_name,
-                "WORKER_FUNCTION_NAME": cancel_worker_fn.function_name,
-                # api_handler itself never touches party_control.py's
-                # functions, but that module (imported by cancel_execution.py
-                # at load time, for worker_handler's use) reads this env var
-                # at import time - set it here too so importing the module
-                # doesn't KeyError for this function.
-                "PARTY_CONTROL_TABLE_NAME": party_control_table.table_name,
-            },
-            timeout=Duration.seconds(10),
-        )
-        executions_table.grant_read_write_data(cancel_api_fn)
-        cancel_worker_fn.grant_invoke(cancel_api_fn)
+        executions_table.grant_read_write_data(cancel_fn)
+        self._grant_coord_ctl(cancel_fn, coord_instance)
 
         # Both registration Lambdas need the `webauthn` PyPI package (server-side WebAuthn
         # verification - see the design plan) - unlike every other Lambda here, they can't
@@ -898,7 +807,7 @@ class StoffelEc2UserDeploymentPersistentStack(Stack):
             "GET", apigateway.LambdaIntegration(logs_fn), api_key_required=True,
         )
         execution_resource.add_resource("cancel").add_method(
-            "POST", apigateway.LambdaIntegration(cancel_api_fn), api_key_required=True,
+            "POST", apigateway.LambdaIntegration(cancel_fn), api_key_required=True,
         )
 
         # No API key: a voter reaching this route only ever has the one-time token from their

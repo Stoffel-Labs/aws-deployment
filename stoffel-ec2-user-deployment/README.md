@@ -7,7 +7,7 @@ credentials of their own and without racing each other for the shared cluster.
 ## Setup
 
 1. Load the submodules: `git submodule update --init --recursive`.
-2. Build the `stoffel-run` binary: `cd StoffelVM && cargo build --release`.
+2. Build the `stoffel` binary: `cd StoffelVM && cargo build --release`.
 3. Build the MPC programs used by the deployments below: `./build-programs`
    (compiles everything under `src/` into `.stflb` bytecode in `programs/`).
 
@@ -20,7 +20,7 @@ credentials. `API_URL` defaults to this deployment's endpoint, so you only
 need to set it if pointing at a different deployment:
 
 ```sh
-API_KEY=<api-key-value> ./run-program aes.stflb --num-parties 5 --threshold 1 --input-total 0
+API_KEY=<api-key-value> ./run-program aes.stflb --num-parties 5 --threshold 1
 ```
 
 This presigns an upload, PUTs the file to S3, submits the job, and prints a
@@ -28,6 +28,11 @@ message every 5s while it's `QUEUED`. It exits as soon as the job is no
 longer `QUEUED` - normally that means `RUNNING` (printing the party/
 coordinator endpoints), but it also exits immediately if the job reaches a
 terminal state before ever running.
+
+How many clients take part, and what each one sends and receives, is read from
+the program. Only a program that loops over `ClientStore.get_number_clients()`
+accepts any number of clients; say how many with `--n-clients <n>`, otherwise
+the job is refused.
 
 Job status values: `QUEUED` → `RUNNING` → `SUCCEEDED` | `FAILED`. Three more
 scripts cover what happens after `run-program` exits at `RUNNING`:
@@ -59,7 +64,7 @@ cd ..
 ./build-programs
 cd stoffel-ec2-user-deployment
 export API_KEY=<api-key-value>
-./run-program ../programs/aes.stflb --num-parties 5 --threshold 1 --input-total 0   # prints job ID
+./run-program ../programs/aes.stflb --num-parties 5 --threshold 1   # prints job ID
 ./wait-for-program <job_id>
 ./get-logs <job_id>
 ./get-results <job_id>
@@ -67,13 +72,16 @@ export API_KEY=<api-key-value>
 
 ## Operator notes
 
+Each job's coordinator registers the uploaded program itself and mints the
+execution ID, so this deployment needs no coordinator operator key.
+
 ### Certificate trust
 
 The coordinator, the parties and `run-client` are addressed by IP address and
 use the self-signed identities from `../ids`, so they all run with
 `--allow-self-signed-cohort` (`run-coord` directly, the parties through
 `STOFFEL_ALLOW_SELF_SIGNED_COHORT=true`): TLS encrypts every connection but
-does not authenticate the peer. `run-coord` and `stoffel-run` refuse a
+does not authenticate the peer. `run-coord` and `stoffel run-node` refuse a
 non-loopback endpoint without an explicit trust choice. Pinning a cohort CA
 root (`--cohort-ca-root`) requires addressing the coordinator and parties by
 the DNS names their certificates carry; see StoffelVM's README, "Cohort CA

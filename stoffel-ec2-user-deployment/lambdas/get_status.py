@@ -26,8 +26,8 @@ def handler(event, context):
         "started_at": item.get("started_at"),
         "finished_at": item.get("finished_at"),
         "endpoints": item.get("endpoints"),
-        # What a client passes as stoffel-run --execution-id (see
-        # start_job.py's execution_id_for); set once the nodes have started.
+        # Minted by the coordinator; a client passes it as
+        # stoffel run-node --execution-id. Set once the nodes have started.
         "execution_id": item.get("execution_id"),
         "error": item.get("error"),
     }

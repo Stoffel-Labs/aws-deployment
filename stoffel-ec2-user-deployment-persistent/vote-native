@@ -1,7 +1,7 @@
 #!/bin/sh
 # Cast the native voter's ballot in a mixed election started from the voting-mixed operator
 # page (web/voting-mixed/start.html): two voters vote in their browsers with a passkey, and
-# this one votes with the native stoffel-run client and an X.509 identity from ../ids, in the
+# this one votes with the native stoffel client and an X.509 identity from ../ids, in the
 # same execution.
 #
 # Unlike ./run-client, this needs no client-env.sh: the election was started from the web
@@ -9,15 +9,15 @@
 # site's public config.json (the same fixed Elastic IPs ./run-program reads - no API key or
 # AWS credentials needed).
 #
-# The client submits the vote to its seat's input index (seat s = input index s, which is how
-# the operator page lays out the roster), then waits for the tally and prints it. It only
+# The client takes the program's client slot with its seat's number, submits the vote, then
+# waits for the tally and prints it. It only
 # returns once all three voters have voted.
 #
-# Requires ../StoffelVM/target/release/stoffel-run (cargo build --release in ../StoffelVM/)
+# Requires ../StoffelVM/target/release/stoffel (cargo build --release in ../StoffelVM/)
 # and ../programs/voting.stflb matching what's staged (./build-programs).
 #
 # Open elections (web/voting-open/start.html) name no voters: with --open, this voter needs no
-# identity from ../ids - stoffel-run generates a fresh one - and takes whichever seat is free
+# identity from ../ids - the client generates a fresh one - and takes whichever seat is free
 # (or --seat, if that one is), first come, first served, like the browser voters.
 #
 # Usage: ./vote-native <execution-id> <1|0> [--client <name>] [--seat <n>] [--open]
@@ -76,9 +76,10 @@ if [ -n "$SEAT" ] || [ "$OPEN" = 0 ]; then
     esac
 fi
 
-BINARY="$DIR/../StoffelVM/target/release/stoffel-run"
+BINARY="$DIR/../StoffelVM/target/release/stoffel"
 PROGRAM_PATH="$DIR/../programs/voting.stflb"
-REQUIRED="$BINARY $PROGRAM_PATH"
+COORD_CERT="$DIR/../ids/pub/coord.crt"
+REQUIRED="$BINARY $PROGRAM_PATH $COORD_CERT"
 if [ "$OPEN" = 0 ]; then
     CERT="$DIR/../ids/pub/clients/$CLIENT.crt"
     KEY="$DIR/../ids/priv/clients/$CLIENT.der"
@@ -126,7 +127,7 @@ if [ "$OPEN" = 1 ]; then
     WHO="a fresh identity (seat ${SEAT:-any free})"
     LOG_NAME="native-open-$$"
 else
-    set -- --cert "$CERT" --key "$KEY" --client-index "$SEAT"
+    set -- --cert "$CERT" --key "$KEY" --client-slot "$SEAT"
     WHO="$CLIENT (seat $SEAT)"
     LOG_NAME="native-$CLIENT"
 fi
@@ -137,17 +138,17 @@ mkdir -p "$LOG_DIR"
 
 echo "Voting as $WHO in execution $EXECUTION_ID - log: $LOG"
 echo "Waiting for the other voters and the tally..."
-RUST_BACKTRACE=1 "$BINARY" \
+RUST_BACKTRACE=1 "$BINARY" run-node \
     --client \
     --program "$PROGRAM_PATH" \
     --servers "$SERVERS" \
     --n-parties "$N_PARTIES" \
     --threshold "$THRESHOLD" \
     --off-chain-coord "$COORD_IP:31415" \
+    --coord-cert "$COORD_CERT" \
     --allow-self-signed-cohort \
     --execution-id "$EXECUTION_ID" \
     "$@" \
-    --timestamp 0 \
     --inputs "$VOTE" \
     --outputs 1 \
     > "$LOG" 2>&1 || {

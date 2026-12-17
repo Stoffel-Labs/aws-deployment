@@ -1,5 +1,5 @@
-"""Polls the party instances (not the coordinator, which never exits on its
-own - same reasoning as the Fargate deployment's orchestrator) to see
+"""Polls the party instances (not the coordinator, whose exit says nothing
+about the parties' results) to see
 whether a job's containers have finished. Invoked repeatedly by the state
 machine's Wait/CheckJobStatus/Choice loop until it reports a terminal status.
 

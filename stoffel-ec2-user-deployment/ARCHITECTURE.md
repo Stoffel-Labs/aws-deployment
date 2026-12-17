@@ -126,9 +126,7 @@ routing.
 - **Party instances**: `num_parties` (CDK context, default 5, max 10)
   `t4g.small` (arm64) EC2 instances, same base setup plus `PROGRAM_S3_BUCKET` read
   access and a `/home/ec2-user/programs` directory for downloaded programs.
-  Party0 is the "leader" other parties dial into, same role as in the
-  Fargate deployment - just addressed by a stable private IP now instead of
-  a Cloud Map DNS name.
+  The parties are equal and dial each other by their stable private IPs.
 - **Elastic IPs**: allocated independently of instance launch
   (`ec2.CfnEIP` + `ec2.CfnEIPAssociation`), one per instance. This is what
   makes every node's public address a plain CloudFormation output the
@@ -209,35 +207,40 @@ above).
 
 - **`StartJob`** (`lambdas/start_job.py`): validates `NUM_PARTIES` against
   `2*THRESHOLD+1..DEPLOYED_PARTIES` (same bounds check as the Fargate
-  orchestrator), marks the job `RUNNING`, then builds and sends one
-  `AWS-RunShellScript` SSM command per node - coordinator and every active
-  party, all fired without waiting on each other, since (unlike the Fargate
-  deployment) no node's address depends on another node having started
-  first. Each party's script `aws s3 cp`s the program onto local disk, then
-  `docker rm -f`+`docker run -d`s a fresh container (`--network host`,
-  `--log-driver awslogs` straight to CloudWatch, `--env-file
-  /etc/stoffel-env` for the baked-in auth token). It deliberately skips
-  `docker login`/`docker pull` - the image is already cached from boot, and
-  `docker run` against an already-present local tag needs neither; this is
-  what keeps each SSM round trip on the order of a second instead of paying
-  for a registry pull on every job. `wait_all_ssm` then polls all the
-  just-sent commands concurrently (bounded by the slowest single one, not
-  their sum) until every container is confirmed started, before recording
-  `endpoints`/`log_streams` into `JobsTable` and returning `RUNNING` -
-  because every address was already known, this doesn't need the Fargate
-  orchestrator's ENI lookup or DNS-propagation wait at all.
+  orchestrator), marks the job `RUNNING`, then starts the job in two steps,
+  each an `AWS-RunShellScript` SSM command:
+  1. **Coordinator.** Its script reads the program's hash and client slots
+     with the party image's `stoffel run-node --print-program-manifest`,
+     starts `run-coord --one-off` with them, and waits until it listens.
+     `run-coord` mints the execution ID itself; the script prints it and the
+     Lambda parses it. A program that accepts any number of clients needs the
+     job's `n_clients`; for any other program `n_clients` is optional and has
+     to match. A refusal here ends up in the job's `error`.
+  2. **Parties**, all in parallel. They have to come second: a party connects
+     to the coordinator once at startup, without retrying, and learns the
+     node roster and the execution from it. All parties are equal - each one
+     is given the addresses of all the others.
+
+  Each script fetches the program and the certificates it needs from S3,
+  logs into ECR and pulls its image (a quick no-op when cached, which picks
+  up a redeployed image otherwise), then `docker rm -f`+`docker run -d`s a
+  fresh container (`--network host`, `--log-driver awslogs` straight to
+  CloudWatch). `wait_all_ssm` polls the commands concurrently until every
+  container is confirmed started, before recording
+  `endpoints`/`log_streams`/`execution_id` into `JobsTable` and returning
+  `RUNNING` - every address is known from the deploy, so this doesn't need
+  the Fargate orchestrator's ENI lookup or DNS-propagation wait.
 - **`CheckJobStatus`** (`lambdas/check_job_status.py`): invoked repeatedly
   by the state machine's `Wait(10s)` → `CheckJobStatus` → `Choice` loop.
   Each invocation sends a fresh, non-blocking `docker inspect` SSM command
-  to every active party instance (not the coordinator, which never exits on
-  its own - same reasoning as the Fargate orchestrator) and reports
+  to every active party instance (not the coordinator, whose exit says nothing
+  about the parties' results) and reports
   `RUNNING` until every party container has exited, then `SUCCEEDED` or
   `FAILED` based on their exit codes.
 - **`FinishJob`** (`lambdas/finish_job.py`): the loop's terminal step (and
   also the shared failure-catch target for `StartJob`/`CheckJobStatus`
-  themselves). Best-effort stops the coordinator's container via SSM - it
-  never exits on its own, so something has to, same as the Fargate
-  orchestrator's `finally: stop_task(coord_arn)` - and writes the final
+  themselves). Best-effort stops the coordinator's container via SSM -
+  after a failed job it would otherwise keep waiting - and writes the final
   `status`/`error`/`finished_at` to `JobsTable`.
 
 ### 6. Read back: status/logs Lambdas
@@ -309,12 +312,11 @@ Meanwhile, once RUNNING: user's own run-client ──(direct TCP)──► coord
   orchestration compute as one that takes a minute - `CheckJobStatus` only
   runs for the few seconds it takes to poll, once every 10 seconds, the
   whole time in between is free.
-- **No `docker pull` on the job-start hot path.** Every instance pre-pulls
-  its image once, at boot. `StartJob`'s per-job scripts trust that cache
-  unconditionally; only the operator-facing `run-nodes` re-pulls (so
-  redeploys are still picked up without replacing an instance) - a
-  deliberate asymmetry between the latency-critical API path and the
-  correctness-critical debugging path.
+- **Image pulls on the job-start path are normally no-ops.** Every instance
+  pre-pulls its image at first boot. A redeploy with new images updates the
+  instances in place without re-running that step, so every job's scripts
+  pull as well: the first job after a redeploy downloads the new images,
+  later ones find them cached.
 
 ## Where things live
 

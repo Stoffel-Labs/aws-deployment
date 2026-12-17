@@ -5,8 +5,8 @@
 # app.py's docstring for why).
 #
 # Content-addresses the .stflb (the same digest StandingProgramCatalog::load
-# derives from the file's bytes, and that `stoffel-run --print-program-id`
-# prints) and uploads it to a dedicated S3 prefix that ./deploy syncs onto
+# derives from the file's bytes, and that `stoffel run-node
+# --print-program-id` prints) and uploads it to a dedicated S3 prefix that ./deploy syncs onto
 # every party instance's --program-dir. This never touches the running
 # containers - a standing node's program catalog is loaded once at
 # container startup and never rescanned (StandingProgramCatalog::load in
@@ -46,27 +46,13 @@ case "$ARG" in
         LOCAL_FILE="$(dirname "$0")/../programs/$ARG.stflb" ;;
 esac
 
-if [ ! -f "$LOCAL_FILE" ]; then
-    echo "ERROR: $LOCAL_FILE not found" >&2
-    echo "  Run: ./build-programs (from the repo root) to build it" >&2
-    exit 1
-fi
-
 if [ -z "$FRIENDLY_NAME" ]; then
     FRIENDLY_NAME="$(basename "$LOCAL_FILE" .stflb)"
 fi
 
-BINARY="$(dirname "$0")/../StoffelVM/target/release/stoffel-run"
-if [ ! -f "$BINARY" ]; then
-    echo "ERROR: $BINARY not found — run 'cargo build --release' in ../StoffelVM/" >&2
-    exit 1
-fi
-
-PROGRAM_ID=$("$BINARY" --print-program-id "$LOCAL_FILE" | grep -Eo '[0-9a-f]{64}' | tail -n 1)
-if [ -z "$PROGRAM_ID" ]; then
-    echo "ERROR: could not derive a program ID for $LOCAL_FILE" >&2
-    exit 1
-fi
+INFO=$("$(dirname "$0")/program-info" "$LOCAL_FILE")
+PROGRAM_ID="${INFO% *}"
+CLIENT_SLOTS="${INFO#* }"
 
 get_output() {
     aws cloudformation describe-stacks --stack-name "$STACK" \
@@ -90,12 +76,14 @@ echo "Registering '$FRIENDLY_NAME' -> $PROGRAM_ID in $PROGRAMS_TABLE ..."
 aws dynamodb put-item --table-name "$PROGRAMS_TABLE" --item "{
     \"name\": {\"S\": \"$FRIENDLY_NAME\"},
     \"program_id\": {\"S\": \"$PROGRAM_ID\"},
+    \"client_slots\": {\"S\": \"$CLIENT_SLOTS\"},
     \"staged_at\": {\"S\": \"$NOW\"}
 }"
 
 echo "Done."
 echo "  name:       $FRIENDLY_NAME"
 echo "  program id: $PROGRAM_ID"
+echo "  client slots (inputs:outputs): $CLIENT_SLOTS"
 echo ""
 echo "Not runnable yet - each standing node loads its program catalog once at startup."
 echo "Run ./deploy to sync this onto every party instance and make it admissible."

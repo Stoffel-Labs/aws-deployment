@@ -1,7 +1,6 @@
 #!/bin/sh
 # Run an already-staged program through the user-facing API: submit an
-# execution, poll until it's no longer PREPARING, then print the party/
-# coordinator endpoints and write client-env.sh so ./run-client works
+# execution, then print its status and write client-env.sh so ./run-client works
 # immediately. Unlike ../stoffel-ec2-user-deployment/run-program, there is
 # no upload step here - programs are staged exclusively by the operator
 # (see GET /programs for what's available), and there is no
@@ -17,7 +16,7 @@
 # needed for that one call) rather than the admission API, since they're
 # fixed Elastic IPs identical for every execution, not anything this
 # specific run's response would carry - see app.py's _add_web_site and
-# admit_execution.py's docstring.
+# submit_execution.py's docstring.
 #
 # Usage: API_KEY=... ./run-program <program-name> [--entry <name>] [--n-clients <n>] [--clients cert0.crt:0,...]
 set -e
@@ -27,7 +26,7 @@ DEFAULT_WEB_URL="https://d1nyapyurezl66.cloudfront.net"
 
 usage() {
     echo "Usage: $0 <program-name> [--entry <name>] [--n-clients <n>] [--clients cert0.crt:0,...]" >&2
-    echo "  e.g.: $0 aes --n-clients 2" >&2
+    echo "  e.g.: $0 client-prod --n-clients 2" >&2
     echo "  See ./list-programs (or GET /programs) for what's staged and runnable." >&2
     exit 1
 }
@@ -109,45 +108,15 @@ SUBMIT_RESPONSE=$(api_call POST /executions "$JOB_PAYLOAD")
 EXECUTION_ID=$(printf '%s\n' "$SUBMIT_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin)['execution_id'])")
 echo "Execution submitted: $EXECUTION_ID"
 
-# Admission Lambda's own timeout is 120s (app.py's AdmitExecutionFn); if
-# it's killed outright (e.g. by that timeout) nothing records FAILED, so
-# don't poll forever.
-ADMISSION_TIMEOUT_S="${ADMISSION_TIMEOUT_S:-180}"
-DEADLINE=$(($(date +%s) + ADMISSION_TIMEOUT_S))
-echo "Waiting for admission..."
-while :; do
-    STATUS_RESPONSE=$(api_call GET "/executions/$EXECUTION_ID")
-    STATUS=$(printf '%s\n' "$STATUS_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status', ''))")
-    case "$STATUS" in
-        PREPARING)
-            if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-                echo "ERROR: execution $EXECUTION_ID still PREPARING after ${ADMISSION_TIMEOUT_S}s - admission likely crashed." >&2
-                echo "  Operator: check the AdmitExecutionFn Lambda's CloudWatch logs. Clean up with ./cancel-execution $EXECUTION_ID" >&2
-                exit 1
-            fi
-            echo "Execution $EXECUTION_ID is still PREPARING..."
-            sleep 3
-            ;;
-        *) break ;;
-    esac
-done
+STATUS_RESPONSE=$(api_call GET "/executions/$EXECUTION_ID")
+STATUS=$(printf '%s\n' "$STATUS_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status', ''))")
 
 echo ""
 printf '%s\n' "$STATUS_RESPONSE" | python3 -m json.tool
 echo ""
 
-if [ "$STATUS" = "FAILED" ]; then
-    # Best-effort archive, same as wait-for-execution's terminal-state
-    # archiving - this branch is itself a terminal state (failed before
-    # ever reaching RUNNING), so there's no later wait-for-execution call
-    # that would otherwise do it.
-    "$(dirname "$0")/get-logs" "$EXECUTION_ID" >/dev/null 2>&1 || true
-    echo "Execution $EXECUTION_ID failed." >&2
-    exit 1
-fi
-
 # Coordinator/party addresses are fixed Elastic IPs, identical for every execution -
-# admission's own response no longer carries them (see admit_execution.py's docstring),
+# the API's responses do not carry them,
 # so they come from the hosted voting site's public config.json instead: a plain,
 # unauthenticated GET, no API key needed for this one call. Soft-fails (skips
 # client-env.sh, same as the old "no endpoints in the response" case) rather than

@@ -1,4 +1,4 @@
-import { StoffelBrowserClient } from "../shared/stoffel-browser-client.js";
+import { StoffelBrowserClient, loadNodePublicKeys } from "../shared/stoffel-browser-client.js";
 
 const DEFAULT_EXECUTION = "0000000000000000000000000000000000000000000000000000000000000001";
 const PARTY_COUNT = 5;
@@ -123,6 +123,7 @@ async function unlockIdentity() {
     partyUrls: endpoints.nodes,
     parties: PARTY_COUNT,
     threshold: THRESHOLD,
+    nodePublicKeys: await loadNodePublicKeys(),
     // Same tradeoff as voting: reconnecting across a tab close/reload matters more here
     // than the tighter memory-only exposure bound.
     persistence: "indexeddb",

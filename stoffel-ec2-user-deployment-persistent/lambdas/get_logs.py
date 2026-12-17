@@ -11,8 +11,8 @@ FilterLogEvents' startTime/endTime to just this execution's window.
 Because every execution running concurrently on a node shares that node's
 one ongoing log stream, this is a best-effort time-window filter, not a
 clean per-execution log - lines from other overlapping executions on the
-same node can appear interleaved. stoffel-run doesn't tag log lines with an
-execution_id to filter on more precisely.
+same node can appear interleaved. Not every log line names its execution, so
+there is nothing to filter on more precisely.
 """
 import json
 import os

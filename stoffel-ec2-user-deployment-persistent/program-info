@@ -1,0 +1,43 @@
+#!/bin/sh
+# Print what the coordinator needs to know about a compiled program, on one line:
+#   <program id> <inputs>:<outputs>,...     (one pair per client slot, in slot order;
+#                                            "-" for a program without clients)
+# Fails for a program that standing nodes refuse to load. Also fails for one that accepts any
+# number of clients: its client slots are not in the program, so they cannot be registered. Used by ./upload-program and ./run.
+#
+# Usage: ./program-info <path-to-.stflb>
+set -e
+
+FILE="${1:?Usage: $0 <path-to-.stflb>}"
+BINARY="$(dirname "$0")/../StoffelVM/target/release/stoffel"
+if [ ! -f "$BINARY" ]; then
+    echo "ERROR: $BINARY not found — run 'cargo build --release' in ../StoffelVM/" >&2
+    exit 1
+fi
+if [ ! -f "$FILE" ]; then
+    echo "ERROR: $FILE not found — run ./build-programs (from the repo root) to build it" >&2
+    exit 1
+fi
+
+INFO=$("$BINARY" run-node --print-program-manifest "$FILE") || {
+    echo "ERROR: could not read $FILE — was it built by this StoffelVM? Run ./build-programs" >&2
+    exit 1
+}
+printf '%s' "$INFO" | python3 -c "
+import json, sys
+info = json.load(sys.stdin)
+manifest = info['manifest']
+if manifest['preprocessing_demand']['secret_ops']:
+    sys.exit('ERROR: ' + sys.argv[1] + ' compares or divides secret values, which standing nodes '
+             'do not support yet - they would not start with it staged')
+if manifest['preprocessing_demand']['dynamic']:
+    sys.exit('ERROR: ' + sys.argv[1] + ' has a loop or batch whose size the compiler cannot '
+             'determine, so standing nodes cannot prepare for it - they would not start with it staged')
+if manifest.get('dynamic_client_inputs'):
+    sys.exit('ERROR: ' + sys.argv[1] + ' accepts any number of clients (it loops over '
+             'ClientStore.get_number_clients()), which this deployment does not support yet - '
+             'give it a fixed number of clients')
+clients = sorted(manifest['clients'], key=lambda client: client['client_slot'])
+slots = [f\"{len(client['inputs'])}:{len(client['outputs'])}\" for client in clients]
+print(info['program_id'], ','.join(slots) or '-')
+" "$FILE"

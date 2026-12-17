@@ -8,10 +8,15 @@ statically from CDK outputs baked into this function's environment - unlike
 the Fargate deployment's orchestrator, there's no ENI lookup or Cloud Map
 registration/DNS-propagation wait here, which is what makes this fast enough
 to run as a short Lambda instead of a long-lived task.
+
+The coordinator starts first. It mints the job's execution ID itself and
+prints it; the parties connect to it once at startup, without retrying, and
+are told the execution and the node roster by it.
 """
 import os
+import re
+import shlex
 import time
-import uuid
 from datetime import datetime, timezone
 
 import boto3
@@ -38,10 +43,44 @@ DEPLOYED_PARTIES = len(PARTY_INSTANCE_IDS)
 
 PROGRAM_MOUNT = "/app/programs"
 
-# The coordinator registers the one-off execution under this program hash and
-# the job's execution ID (run-coord --one-off <hash>,<execution-id>), the same
-# placeholder hash ../stoffel-ec2-cross-region-deployment/run-nodes uses.
-ONE_OFF_PROGRAM_HASH = "0000000000000000000000000000000000000000000000000000000000000002"
+# Seconds the coordinator script waits for run-coord to mint the execution.
+COORD_STARTUP_S = 30
+
+# Run on the coordinator instance over `stoffel run-node --print-program-manifest`,
+# with the requested number of clients ("" if the job names none) as argument.
+# Prints "<program id> <inputs>:<outputs>,..." with one pair per client slot in
+# slot order ("-" for a program without clients). A program that loops over
+# ClientStore.get_number_clients() declares what each further client sends, but
+# not how many there are, so the job has to say.
+MANIFEST_PY = """
+import json, sys
+info = json.load(sys.stdin)
+requested = int(sys.argv[1]) if sys.argv[1] else None
+named = {c["client_slot"]: c for c in info["manifest"]["clients"]}
+templates = info["manifest"].get("dynamic_client_inputs") or []
+fixed = max(named, default=-1) + 1
+if not templates:
+    if requested not in (None, fixed):
+        sys.exit("the job asks for %d client(s), but the program has %d" % (requested, fixed))
+    count = fixed
+elif requested is None:
+    sys.exit("the program takes any number of clients: say how many with --n-clients")
+elif requested < fixed:
+    sys.exit("the job asks for %d client(s), but the program needs at least %d" % (requested, fixed))
+else:
+    count = requested
+pairs = []
+for slot in range(count):
+    client = named.get(slot, {"inputs": [], "outputs": []})
+    inputs = client["inputs"]
+    matching = [t for t in templates if t["first_client_slot"] <= slot]
+    if not inputs and matching:
+        inputs = max(matching, key=lambda t: t["first_client_slot"])["inputs"]
+    elif slot not in named:
+        sys.exit("the program does not use client slot %d" % slot)
+    pairs.append("%d:%d" % (len(inputs), len(client["outputs"])))
+print(info["program_id"], ",".join(pairs) or "-")
+"""
 
 jobs_table = dynamodb.Table(JOBS_TABLE_NAME)
 
@@ -87,7 +126,9 @@ def send_ssm(instance_id, script):
 def wait_all_ssm(pending, timeout_s=90, interval_s=1):
     """pending: dict[label] -> (instance_id, command_id). Polls all of them
     concurrently (bounded by the slowest single command, not the sum) until
-    every one reaches Success, or raises on the first failure/timeout."""
+    every one reaches Success, or raises on the first failure/timeout.
+    Returns dict[label] -> standard output."""
+    outputs = {}
     deadline = time.time() + timeout_s
     remaining = dict(pending)
     time.sleep(interval_s)  # give SSM a moment to register the commands
@@ -101,6 +142,7 @@ def wait_all_ssm(pending, timeout_s=90, interval_s=1):
                 continue
             status = resp["Status"]
             if status == "Success":
+                outputs[label] = resp.get("StandardOutputContent", "")
                 del remaining[label]
             elif status in ("Cancelled", "TimedOut", "Failed", "Cancelling"):
                 raise RuntimeError(
@@ -109,6 +151,7 @@ def wait_all_ssm(pending, timeout_s=90, interval_s=1):
                 )
         if remaining:
             time.sleep(interval_s)
+    return outputs
 
 
 def ping_snippet(self_name, addr_book):
@@ -120,84 +163,153 @@ def ping_snippet(self_name, addr_book):
     return " ".join(parts)
 
 
-def execution_id_for(job_id):
-    """A nonzero 64-hex-digit execution ID derived from the job ID (a UUID),
-    so a client can be given it alongside the endpoints. stoffel-run rejects
-    an all-zero ID."""
-    return "0" * 32 + uuid.UUID(job_id).hex
+def client_cert(i):
+    """Client i's certificate in the container's /app/ids layout. The client
+    of slot i is ids/'s client i."""
+    return f"/app/ids/pub/clients/client{i}.crt"
 
 
-def expected_client_certs(n_input_clients):
-    """The first n client certificates, in the container's /app/ids layout -
-    the same choice as ../stoffel-ec2-cross-region-deployment/run-nodes."""
-    return [f"/app/ids/pub/clients/client{i}.crt" for i in range(n_input_clients)]
-
-
-def fetch_ids_lines(private_files, num_parties, client_certs):
+def fetch_ids_lines(files):
     """Shell lines fetching only the identity files a node needs into
-    /home/ec2-user/ids: its own certificate/key, every party's certificate and
-    the expected clients' certificates. ids/ holds thousands of client key
-    pairs, so syncing the whole tree on every job would take minutes."""
-    files = list(private_files)
-    files += [f"pub/nodes/node{i}.crt" for i in range(num_parties)]
-    files += [c.removeprefix("/app/ids/") for c in client_certs]
-    lines = [
+    /home/ec2-user/ids. ids/ holds thousands of client key pairs, so syncing
+    the whole tree on every job would take minutes."""
+    return [
         "rm -rf /home/ec2-user/ids",
         "mkdir -p /home/ec2-user/ids/pub/nodes /home/ec2-user/ids/priv/nodes "
         "/home/ec2-user/ids/pub/clients",
-    ]
-    lines += [
+    ] + [
         f"aws s3 cp --only-show-errors s3://{PROGRAM_S3_BUCKET}/ids/{f} /home/ec2-user/ids/{f}"
         for f in files
     ]
-    return lines
 
 
-def build_coord_script(node_certs, num_parties, threshold, n_inputs, client_certs, backend,
-                       execution_id, stream, pings):
+def fetch_client_certs_lines(count):
+    """Shell lines fetching the certificates of clients 0..count-1; count is a
+    number or a shell variable. Beyond a few, one recursive copy is much
+    faster than starting the AWS CLI once per file."""
+    src, dst = f"s3://{PROGRAM_S3_BUCKET}/ids/pub/clients", "/home/ec2-user/ids/pub/clients"
+    return [
+        "i=0; set --",
+        f'while [ "$i" -lt "{count}" ]; do set -- "$@" --include "client$i.crt"; i=$((i + 1)); done',
+        f'if [ "{count}" -gt 8 ]; then',
+        f'  aws s3 cp --only-show-errors --recursive {src}/ {dst}/ --exclude "*" "$@"',
+        "else",
+        "  i=0",
+        f'  while [ "$i" -lt "{count}" ]; do',
+        f'    aws s3 cp --only-show-errors "{src}/client$i.crt" "{dst}/client$i.crt"; i=$((i + 1))',
+        "  done",
+        "fi",
+    ]
+
+
+def fetch_program_line(program_s3_key, program_basename):
+    return (
+        f"aws s3 cp --only-show-errors {shlex.quote(f's3://{PROGRAM_S3_BUCKET}/{program_s3_key}')} "
+        f"{shlex.quote(f'/home/ec2-user/programs/{program_basename}')}"
+    )
+
+
+def pull_lines(*image_uris):
+    """Log in and pull before every run: the boot-time pre-pull (see
+    _base_user_data in app.py) only covers the image the instance was created
+    with, and a later `cdk deploy` with new images updates the instance in
+    place without re-running user data. A pull of an image that is already
+    cached is a quick no-op."""
+    return [
+        f"aws ecr get-login-password --region {REGION} | docker login --username AWS "
+        # Its warning about the stored password would otherwise lead every
+        # error message a failing script reports.
+        f"--password-stdin {image_uris[0].split('/')[0]} >/dev/null 2>/tmp/stoffel-login.err "
+        "|| { cat /tmp/stoffel-login.err >&2; exit 1; }",
+        *[f"docker pull --quiet {uri} >/dev/null" for uri in image_uris],
+    ]
+
+
+def coord_client_lines():
+    """Shell lines adding the program's client slots, and the certificates of
+    the clients they belong to (client0, client1, ...), to PROGRAM_ARGS."""
+    return [
+        *fetch_client_certs_lines("$SLOTS"),
+        'CERTS=""; i=0',
+        'while [ "$i" -lt "$SLOTS" ]; do CERTS="$CERTS,/app/ids/pub/clients/client$i.crt"; i=$((i + 1)); done',
+        '[ "$SLOTS" -eq 0 ] || PROGRAM_ARGS="$PROGRAM_ARGS --client-io $CLIENT_IO --client-certs ${CERTS#,}"',
+    ]
+
+
+def build_coord_script(program_s3_key, program_basename, num_parties, threshold,
+                       n_clients, stream, pings):
+    node_files = [f"pub/nodes/node{i}.crt" for i in range(num_parties)]
     run_coord_args = (
-        "--addr 0.0.0.0 "
-        f"--one-off {ONE_OFF_PROGRAM_HASH},{execution_id} "
+        "--addr 0.0.0.0 --one-off "
         "--server-cert /app/ids/pub/coord.crt --server-key /app/ids/priv/coord.der "
-        f"--n {num_parties} --t {threshold} --n-inputs {n_inputs} --backend {backend} "
-        f"--initial-mpc-nodes {node_certs} "
+        f"--node-certs {','.join('/app/ids/' + f for f in node_files)} --t {threshold} "
         # The coordinator and parties are addressed by IP address and use the
         # self-signed identities from ../ids, and run-coord refuses a
         # non-loopback listener without an explicit trust choice. Pinning a
         # cohort CA root (--cohort-ca-root) would need DNS addressing.
-        "--allow-self-signed-cohort"
+        "--allow-self-signed-cohort $PROGRAM_ARGS"
     )
-    if client_certs:
-        run_coord_args += f" --output-clients {','.join(client_certs)}"
     entry = f'/app/run-coord {run_coord_args}; EXIT=$?; {pings} exit $EXIT'
-    # Log in and pull before every run: the boot-time pre-pull (see
-    # _base_user_data in app.py) only covers the image the instance was
-    # created with, and a later `cdk deploy` with new images updates the
-    # instance in place without re-running user data. A pull of an image
-    # that is already cached is a quick no-op.
+    program = f"/app/programs/{program_basename}"
     return "\n".join([
         "set -e",
+        "mkdir -p /home/ec2-user/programs",
         # The coordinator image carries no identities: fetch the coordinator's
-        # own certificate/key plus the party and client certificates it
-        # checks, and mount them at /app/ids.
-        *fetch_ids_lines(["pub/coord.crt", "priv/coord.der"], num_parties, client_certs),
-        f"aws ecr get-login-password --region {REGION} | docker login --username AWS "
-        f"--password-stdin {COORD_IMAGE_URI.split('/')[0]} >/dev/null",
-        f"docker pull --quiet {COORD_IMAGE_URI}",
+        # own certificate/key plus the party certificates it checks, and mount
+        # them at /app/ids.
+        *fetch_ids_lines(["pub/coord.crt", "priv/coord.der", *node_files]),
+        fetch_program_line(program_s3_key, program_basename),
+        *pull_lines(COORD_IMAGE_URI, PARTY_IMAGE_URI),
+        # What the coordinator has to register - the program's hash and its
+        # client slots - is read from the program with the party image's
+        # stoffel, the same build that will run it.
+        f"docker run --rm -v /home/ec2-user/programs:/app/programs:ro --entrypoint /app/stoffel "
+        f"{PARTY_IMAGE_URI} run-node --print-program-manifest {shlex.quote(program)} "
+        "> /tmp/stoffel-manifest.json",
+        f"INFO=$(python3 -c {shlex.quote(MANIFEST_PY)} {shlex.quote(str(n_clients or ''))} < /tmp/stoffel-manifest.json)",
+        'CLIENT_IO="${INFO#* }"',
+        'PROGRAM_ARGS="--hash ${INFO%% *}"',
+        'SLOTS=0; [ "$CLIENT_IO" = "-" ] || SLOTS=$(($(echo "$CLIENT_IO" | tr "," "\n" | wc -l)))',
+        *coord_client_lines(),
         f"docker rm -f {CONTAINER_NAME} >/dev/null 2>&1 || true",
         f"docker run -d --name {CONTAINER_NAME} --network host --log-driver awslogs "
         f"--log-opt awslogs-region={REGION} --log-opt awslogs-group={LOG_GROUP_NAME} --log-opt awslogs-stream={stream} "
         f"-v /home/ec2-user/ids:/app/ids:ro "
-        f"--env-file /etc/stoffel-env "
-        f"-e STOFFEL_N_PARTIES=\"{num_parties}\" "
-        f"--entrypoint /bin/bash {COORD_IMAGE_URI} -c '{entry}'",
+        f'-e PROGRAM_ARGS="$PROGRAM_ARGS" '
+        f"--entrypoint /bin/bash {COORD_IMAGE_URI} -c '{entry}' >/dev/null",
+        # Hand back the execution ID run-coord minted, once it is listening.
+        "n=0",
+        f'while [ "$n" -lt {COORD_STARTUP_S * 2} ]; do',
+        f"  LOGS=$(docker logs {CONTAINER_NAME} 2>&1 || true)",
+        r'  ID=$(echo "$LOGS" | sed -n "s/^Minted execution \([0-9a-f]\{64\}\) .*/\1/p")',
+        '  if [ -n "$ID" ] && echo "$LOGS" | grep -q "^Listening on "'
+        ' && (ss -ltn | grep -q ":31415 "); then',
+        '    echo "EXECUTION_ID=$ID"; echo "CLIENT_IO=$CLIENT_IO"; exit 0',
+        "  fi",
+        f'  [ "$(docker inspect --format "{{{{.State.Running}}}}" {CONTAINER_NAME})" = true ] || break',
+        '  if echo "$LOGS" | grep -q "^Error: "; then break; fi',
+        "  n=$((n + 1)); sleep 0.5",
+        "done",
+        'echo "the coordinator did not start:" >&2; echo "$LOGS" | grep "^Error: " >&2 '
+        '|| echo "$LOGS" | tail -n 20 >&2',
+        "exit 1",
     ])
 
 
+def parse_coord_output(output):
+    """The minted execution ID and each client slot's input count, from
+    build_coord_script's last lines."""
+    execution_id = re.search(r"^EXECUTION_ID=([0-9a-f]{64})$", output, re.M)
+    client_io = re.search(r"^CLIENT_IO=(-|[0-9:,]+)$", output, re.M)
+    if not execution_id or not client_io:
+        raise RuntimeError(f"the coordinator reported no execution ID: {output[-500:]}")
+    pairs = [] if client_io[1] == "-" else client_io[1].split(",")
+    return execution_id[1], [int(pair.split(":")[0]) for pair in pairs]
+
+
 def build_party_script(
-    party_id, bind_port, rpc_port, program_s3_key, program_basename, program_path,
-    client_certs, client_input_count, backend, curve, num_parties, threshold, coord_addr,
-    bootstrap_addr, execution_id, stream, pings,
+    party_id, program_s3_key, program_basename, input_counts, backend, curve,
+    num_parties, threshold, coord_addr, stream, pings,
 ):
     env = {
         "STOFFEL_N_PARTIES": str(num_parties),
@@ -206,33 +318,34 @@ def build_party_script(
         "RUST_LOG": "info",
         "RUST_BACKTRACE": "1",
         "STOFFEL_SKIP_HOST_WAIT": "true",
-        "STOFFEL_ROLE": "leader" if party_id == 0 else "party",
+        "STOFFEL_ROLE": "party",
         "STOFFEL_PARTY_ID": str(party_id),
-        "STOFFEL_BIND_ADDR": f"0.0.0.0:{bind_port}",
-        "STOFFEL_RPC_ADDR": f"0.0.0.0:{rpc_port}",
+        "STOFFEL_BIND_ADDR": f"0.0.0.0:{9000 + party_id}",
+        # The container shares the host's network, where the entrypoint's
+        # address detection does not reliably find the private IP.
+        "STOFFEL_ADVERTISE_IP": PARTY_PRIVATE_IPS[party_id],
+        "STOFFEL_PEERS": ",".join(
+            f"{PARTY_PRIVATE_IPS[i]}:{9000 + i}" for i in range(num_parties) if i != party_id
+        ),
+        "STOFFEL_RPC_ADDR": f"0.0.0.0:{16180 + party_id}",
         "STOFFEL_CERT": f"/app/ids/pub/nodes/node{party_id}.crt",
         "STOFFEL_KEY": f"/app/ids/priv/nodes/node{party_id}.der",
-        "STOFFEL_PROGRAM": program_path,
+        "STOFFEL_PROGRAM": f"{PROGRAM_MOUNT}/{program_basename}",
         "STOFFEL_MPC_BACKEND": backend,
         "STOFFEL_MPC_CURVE": curve,
         "STOFFEL_COORD_ADDR": coord_addr,
-        # One fresh execution per job, registered by the coordinator's
-        # --one-off; the parties exit once it finishes.
-        "STOFFEL_EXECUTION_ID": execution_id,
+        "STOFFEL_COORD_CERT": "/app/ids/pub/coord.crt",
+        # The parties exit once the job's one execution finishes.
         "STOFFEL_ONE_OFF": "true",
-        "STOFFEL_PARTY_CERTIFICATES": ",".join(
-            f"/app/ids/pub/nodes/node{i}.crt" for i in range(num_parties)
-        ),
         # IP-addressed with ../ids' self-signed identities: see
         # build_coord_script. docker/entrypoint.sh turns this into
-        # stoffel-run's --allow-self-signed-cohort.
+        # stoffel run-node's --allow-self-signed-cohort.
         "STOFFEL_ALLOW_SELF_SIGNED_COHORT": "true",
     }
-    if client_certs:
-        env["STOFFEL_EXPECTED_CLIENTS"] = ",".join(client_certs)
-        env["STOFFEL_CLIENT_INPUT_COUNT"] = str(client_input_count)
-    if bootstrap_addr:
-        env["STOFFEL_BOOTSTRAP_ADDR"] = bootstrap_addr
+    if input_counts:
+        env["STOFFEL_EXPECTED_CLIENTS"] = ",".join(client_cert(i) for i in range(len(input_counts)))
+        env["STOFFEL_CLIENT_INPUT_COUNT"] = str(max(max(input_counts), 1))
+        env["STOFFEL_CLIENT_INPUT_TOTAL"] = str(sum(input_counts))
     env_flags = " ".join(f'-e {k}="{v}"' for k, v in env.items())
 
     entry = (
@@ -247,24 +360,22 @@ def build_party_script(
     return "\n".join([
         "set -e",
         "mkdir -p /home/ec2-user/programs",
-        f"aws s3 cp --only-show-errors s3://{PROGRAM_S3_BUCKET}/{program_s3_key} /home/ec2-user/programs/{program_basename}",
+        fetch_program_line(program_s3_key, program_basename),
         # Identity certs/keys are not baked into the party image: fetch them
         # fresh on every job start (see fetch_ids_lines), so a job started
         # any time after the operator's ./upload-ids picks up current certs,
         # then bind-mount them at /app/ids.
-        *fetch_ids_lines(
-            [f"pub/nodes/node{party_id}.crt", f"priv/nodes/node{party_id}.der"],
-            num_parties, client_certs,
-        ),
-        # Same as build_coord_script: pick up a redeployed image.
-        f"aws ecr get-login-password --region {REGION} | docker login --username AWS "
-        f"--password-stdin {PARTY_IMAGE_URI.split('/')[0]} >/dev/null",
-        f"docker pull --quiet {PARTY_IMAGE_URI}",
+        *fetch_ids_lines([
+            "pub/coord.crt",
+            f"pub/nodes/node{party_id}.crt", f"priv/nodes/node{party_id}.der",
+        ]),
+        *fetch_client_certs_lines(len(input_counts)),
+        *pull_lines(PARTY_IMAGE_URI),
         f"docker rm -f {CONTAINER_NAME} >/dev/null 2>&1 || true",
         f"docker run -d --name {CONTAINER_NAME} --network host --log-driver awslogs "
         f"--log-opt awslogs-region={REGION} --log-opt awslogs-group={LOG_GROUP_NAME} --log-opt awslogs-stream={stream} "
         f"-v /home/ec2-user/programs:/app/programs:ro -v /home/ec2-user/ids:/app/ids:ro "
-        f"--env-file /etc/stoffel-env {env_flags} "
+        f"{env_flags} "
         f"--entrypoint /bin/bash {PARTY_IMAGE_URI} -c '{entry}'",
     ])
 
@@ -277,15 +388,8 @@ def handler(event, context):
     threshold = int(job.get("threshold", 1))
     backend = job.get("backend", "honeybadger")
     curve = job.get("curve", "bls12-381")
-    # n_input_clients input clients with client_input_count inputs each. An
-    # older request's n_inputs (input total) is read as that many
-    # single-input clients.
-    n_input_clients = int(job.get("n_input_clients") or job.get("n_inputs") or 0)
-    client_input_count = int(job.get("client_input_count") or 1)
-    n_inputs = n_input_clients * client_input_count
-    client_certs = expected_client_certs(n_input_clients)
-    execution_id = execution_id_for(job_id)
-
+    if not re.fullmatch(r"[0-9]*", str(job.get("n_clients") or "")):
+        fail(job_id, f"invalid n_clients={job['n_clients']!r}")
     min_parties = 2 * threshold + 1
     if num_parties < min_parties or num_parties > DEPLOYED_PARTIES:
         fail(job_id, f"invalid num_parties={num_parties} for threshold={threshold} "
@@ -294,41 +398,39 @@ def handler(event, context):
     update_job(job_id, status="RUNNING", started_at=now_iso())
 
     program_basename = os.path.basename(program_s3_key)
-    program_path = f"{PROGRAM_MOUNT}/{program_basename}"
-    node_certs = ",".join(f"/app/ids/pub/nodes/node{i}.crt" for i in range(num_parties))
     coord_addr = f"{COORD_PRIVATE_IP}:31415"
-    bootstrap_addr = f"{PARTY_PRIVATE_IPS[0]}:9000"
     addr_book = [("coord", COORD_PRIVATE_IP)] + [
         (f"node{i}", PARTY_PRIVATE_IPS[i]) for i in range(num_parties)
     ]
 
-    print(f"[{job_id}] starting coordinator + {num_parties} parties...", flush=True)
-
-    pending = {}
-
     coord_stream = f"coordinator/{job_id}"
-    coord_script = build_coord_script(node_certs, num_parties, threshold, n_inputs, client_certs,
-                                       backend, execution_id, coord_stream,
-                                       ping_snippet("coord", addr_book))
-    pending["coordinator"] = (COORD_INSTANCE_ID, send_ssm(COORD_INSTANCE_ID, coord_script))
-
     log_streams = {"coordinator": coord_stream}
     endpoints = {"coordinator": f"{COORD_PUBLIC_IP}:31415"}
 
-    for i in range(num_parties):
-        stream = f"party{i}/{job_id}"
-        script = build_party_script(
-            i, 9000 + i, 16180 + i, program_s3_key, program_basename, program_path,
-            client_certs, client_input_count, backend, curve, num_parties, threshold, coord_addr,
-            bootstrap_addr if i != 0 else "", execution_id, stream,
-            ping_snippet(f"node{i}", addr_book),
-        )
-        pending[f"party{i}"] = (PARTY_INSTANCE_IDS[i], send_ssm(PARTY_INSTANCE_IDS[i], script))
-        log_streams[f"party{i}"] = stream
-        endpoints[f"party{i}"] = f"{PARTY_PUBLIC_IPS[i]}:{16180 + i}"
-
+    print(f"[{job_id}] starting the coordinator...", flush=True)
     try:
-        wait_all_ssm(pending, timeout_s=90)
+        script = build_coord_script(program_s3_key, program_basename, num_parties, threshold,
+                                    job.get("n_clients"), coord_stream,
+                                    ping_snippet("coord", addr_book))
+        outputs = wait_all_ssm(
+            {"coordinator": (COORD_INSTANCE_ID, send_ssm(COORD_INSTANCE_ID, script))},
+            timeout_s=150,
+        )
+        execution_id, input_counts = parse_coord_output(outputs["coordinator"])
+
+        print(f"[{job_id}] execution {execution_id}: starting {num_parties} parties...", flush=True)
+        pending = {}
+        for i in range(num_parties):
+            stream = f"party{i}/{job_id}"
+            script = build_party_script(
+                i, program_s3_key, program_basename, input_counts,
+                backend, curve,
+                num_parties, threshold, coord_addr, stream, ping_snippet(f"node{i}", addr_book),
+            )
+            pending[f"party{i}"] = (PARTY_INSTANCE_IDS[i], send_ssm(PARTY_INSTANCE_IDS[i], script))
+            log_streams[f"party{i}"] = stream
+            endpoints[f"party{i}"] = f"{PARTY_PUBLIC_IPS[i]}:{16180 + i}"
+        wait_all_ssm(pending, timeout_s=120)
     except Exception as e:
         fail(job_id, f"failed to start nodes: {e}")
 
