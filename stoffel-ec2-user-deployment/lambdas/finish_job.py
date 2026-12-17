@@ -3,6 +3,11 @@
 a failed one it would keep waiting) and
 records the final status/error in DynamoDB.
 
+A succeeded job that asked for an output retention (output_retention_s) keeps
+its coordinator, which exits by itself after that time. Returns how long the
+state machine has to hold the job lock for it, as hold_s: the next job replaces
+the coordinator.
+
 Invoked either from the normal path (outcome = CheckJobStatus's terminal
 SUCCEEDED/FAILED payload) or from the state machine's shared failure path
 (outcome = a synthetic {"status": "FAILED", "error": <Step Functions error
@@ -55,7 +60,10 @@ def handler(event, context):
     status = outcome.get("job_status") or outcome.get("status") or "FAILED"
     error = outcome.get("error")
 
-    stop_coordinator()
+    retention_s = int(job.get("output_retention_s") or 0)
+    hold_s = retention_s if status == "SUCCEEDED" else 0
+    if not hold_s:
+        stop_coordinator()
 
     expr_names = {"#status": "status"}
     expr_values = {":status": status, ":finished_at": now_iso()}
@@ -73,4 +81,4 @@ def handler(event, context):
     )
 
     print(f"[{job_id}] finished: {status}", flush=True)
-    return {"status": status}
+    return {"status": status, "hold_s": hold_s}

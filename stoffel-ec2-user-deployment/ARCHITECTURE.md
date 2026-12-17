@@ -101,7 +101,7 @@ one serialized queue (§4) - while adding a third:
      Functions. Lambda cold starts are low-single-digit seconds at worst,
      and a warm one is much faster still - either way, far below a Fargate
      task's launch time. The "waiting for the job to finish" part (which
-     can legitimately take much longer, up to the state machine's 2h
+     can legitimately take much longer, up to the state machine's 3h
      timeout) happens in a Step Functions `Wait` state polling
      `CheckJobStatus`, not inside a long-running Lambda - so a slow job
      costs nothing extra in orchestration compute while it waits, and no
@@ -221,6 +221,10 @@ above).
      client slot first has it, and the execution is aborted if a slot or an
      input is still missing at its deadline. The parties then run with
      `--allow-open-admission` and learn the clients from the coordinator.
+     `output_retention_s` tells the coordinator how long to stay up after the
+     program finished. `FinishJob` then leaves it running, and the state
+     machine holds the job lock that long (`HoldOutputs`), because the next
+     job replaces the coordinator container.
   2. **Parties**, all in parallel. They have to come second: a party connects
      to the coordinator once at startup, without retrying, and learns the
      node roster and the execution from it. All parties are equal - each one

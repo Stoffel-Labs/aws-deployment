@@ -245,10 +245,11 @@ def coord_admission_lines(open_timeouts):
 
 
 def build_coord_script(program_s3_key, program_basename, num_parties, threshold,
-                       n_clients, open_timeouts, stream, pings):
+                       n_clients, open_timeouts, output_retention_s, stream, pings):
     node_files = [f"pub/nodes/node{i}.crt" for i in range(num_parties)]
     run_coord_args = (
         "--addr 0.0.0.0 --one-off "
+        + (f"--one-off-output-retention-secs {output_retention_s} " if output_retention_s else "") +
         "--server-cert /app/ids/pub/coord.crt --server-key /app/ids/priv/coord.der "
         f"--node-certs {','.join('/app/ids/' + f for f in node_files)} --t {threshold} "
         # The coordinator and parties are addressed by IP address and use the
@@ -424,7 +425,8 @@ def handler(event, context):
     print(f"[{job_id}] starting the coordinator...", flush=True)
     try:
         script = build_coord_script(program_s3_key, program_basename, num_parties, threshold,
-                                    job.get("n_clients"), open_timeouts, coord_stream,
+                                    job.get("n_clients"), open_timeouts,
+                                    int(job.get("output_retention_s") or 0), coord_stream,
                                     ping_snippet("coord", addr_book))
         outputs = wait_all_ssm(
             {"coordinator": (COORD_INSTANCE_ID, send_ssm(COORD_INSTANCE_ID, script))},

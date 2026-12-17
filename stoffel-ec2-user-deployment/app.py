@@ -604,10 +604,22 @@ class StoffelEc2UserDeploymentStack(Stack):
                 "outcome": sfn.JsonPath.string_at("$.check_result"),
             }),
             payload_response_only=True,
-            result_path=sfn.JsonPath.DISCARD,
+            result_path="$.finish_result",
         )
         finish_job.add_catch(handle_failure, errors=["States.ALL"], result_path="$.run_error")
-        finish_job.next(release_lock)
+
+        # The coordinator still serves the job's outputs for hold_s seconds, and
+        # the next job would replace it, so keep the lock until then.
+        hold_outputs = sfn.Wait(
+            self, "HoldOutputs",
+            time=sfn.WaitTime.seconds_path("$.finish_result.hold_s"),
+        )
+        hold_outputs.next(release_lock)
+        finish_job.next(
+            sfn.Choice(self, "KeepsOutputs")
+            .when(sfn.Condition.number_greater_than("$.finish_result.hold_s", 0), hold_outputs)
+            .otherwise(release_lock)
+        )
 
         is_running = sfn.Choice(self, "IsRunning")
         is_running.when(
@@ -625,7 +637,8 @@ class StoffelEc2UserDeploymentStack(Stack):
             self, "JobStateMachine",
             definition_body=sfn.DefinitionBody.from_chainable(chain),
             state_machine_type=sfn.StateMachineType.STANDARD,
-            timeout=Duration.hours(2),
+            # 2 hours for the job, 1 for its outputs (MAX_OUTPUT_RETENTION_S).
+            timeout=Duration.hours(3),
         )
 
     def _add_pipe(self, jobs_queue: sqs.Queue, state_machine: sfn.StateMachine) -> pipes.CfnPipe:

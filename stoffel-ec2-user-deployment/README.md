@@ -67,6 +67,27 @@ and `--input-timeout`, in seconds). Anyone who can reach the coordinator and
 knows the execution ID can take a slot, and one person can take several with
 several certificates.
 
+### Submitting now, fetching the outputs later
+
+By default a client submits its inputs and stays until it has its outputs. It can
+also leave in between and come back:
+
+```sh
+./run-program ../programs/voting.stflb --output-retention 600
+./run-client 0 1 --submit-only
+./run-client 0 --outputs-only
+```
+
+`--submit-only` still waits until all clients have joined, because the parties
+only hand out the input masks then. `--outputs-only` waits for the program to
+finish. Use the same certificate, but no `--client-slot`: the coordinator knows
+which slot the certificate has.
+
+`--output-retention` (at most 3600) is how many seconds after the program
+finished the outputs can still be fetched. The job is `SUCCEEDED` right away,
+but the next one only starts after that time. Without it the coordinator is
+stopped, and the outputs are gone, within seconds of the job's end.
+
 ### Following a job
 
 Job status values: `QUEUED` → `RUNNING` → `SUCCEEDED` | `FAILED`. Three more

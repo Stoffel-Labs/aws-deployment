@@ -15,7 +15,15 @@
 #   --client-slot: the client slot of the program to take (default: <client_id>): one, e.g. 3,
 #                  or the lowest free one of a range, e.g. 1-5. The program fixes what each
 #                  slot sends and receives. All slots of a range have to take the same inputs;
-#                  their outputs may differ. Required with --cert.
+#                  their outputs may differ. Required with --cert, unless
+#                  --outputs-only is given.
+#
+#   --submit-only: leave once the inputs are submitted, instead of waiting for the outputs.
+#                  Submitting waits until all clients have joined.
+#   --outputs-only: fetch the outputs later, with the same certificate but no --client-slot:
+#                  the coordinator knows which slot the certificate has.
+#                  Possible until the job is over, or longer with ./run-program
+#                  --output-retention.
 #
 #   Who may take part is up to the job: by default client<i> in slot i. In one started with
 #   ./run-program --open anyone may, also with a self-signed certificate nobody has
@@ -28,7 +36,7 @@
 set -e
 
 usage() {
-    echo "Usage: $0 <client_id> | --cert <file> --key <file> [inputs [client_slot]] [--client-slot <slot> | <first>-<last>]" >&2
+    echo "Usage: $0 <client_id> | --cert <file> --key <file> [inputs [client_slot]] [--client-slot <slot> | <first>-<last>] [--submit-only|--outputs-only]" >&2
     exit 1
 }
 
@@ -43,10 +51,14 @@ esac
 
 INPUTS=""
 CLIENT_SLOT=""
+PHASE=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --client-slot) CLIENT_SLOT="$2"; shift 2 ;;
+        --submit-only|--outputs-only)
+            [ -z "$PHASE" ] || [ "$PHASE" = "$1" ] || { echo "ERROR: --submit-only and --outputs-only exclude each other" >&2; exit 1; }
+            PHASE="$1"; shift ;;
         --cert) CERT="$2"; shift 2 ;;
         --key) KEY="$2"; shift 2 ;;
         # A leading minus followed by a digit or dot is a negative input
@@ -73,12 +85,12 @@ if [ -n "$CLIENT_ID" ]; then
     [ -z "$CERT$KEY" ] || { echo "ERROR: pass either a client ID or --cert and --key" >&2; exit 1; }
     CERT="../ids/pub/clients/client${CLIENT_ID}.crt"
     KEY="../ids/priv/clients/client${CLIENT_ID}.der"
-    CLIENT_SLOT="${CLIENT_SLOT:-$CLIENT_ID}"
+    [ "$PHASE" = --outputs-only ] || CLIENT_SLOT="${CLIENT_SLOT:-$CLIENT_ID}"
 elif [ -z "$CERT" ] || [ -z "$KEY" ]; then
     echo "ERROR: name your certificate: a client ID, or --cert and --key" >&2
     usage
 fi
-if [ -z "$CLIENT_SLOT" ]; then
+if [ -z "$CLIENT_SLOT" ] && [ "$PHASE" != --outputs-only ]; then
     echo "ERROR: say which slot to take: --client-slot <slot>, or --client-slot <first>-<last>" >&2
     usage
 fi
@@ -140,11 +152,13 @@ set -- run-node \
     --key "$KEY" \
     --mpc-backend "${BACKEND:-honeybadger}" \
     --mpc-curve "${CURVE:-bls12-381}" \
-    --client-slot "$CLIENT_SLOT" \
     --allow-self-signed-cohort
 
+[ -z "$CLIENT_SLOT" ] || set -- "$@" --client-slot "$CLIENT_SLOT"
 if [ -n "$INPUTS" ]; then
     set -- "$@" --inputs "$INPUTS"
 fi
+
+[ -z "$PHASE" ] || set -- "$@" "$PHASE"
 
 RUST_BACKTRACE=1 exec "$BINARY" "$@"

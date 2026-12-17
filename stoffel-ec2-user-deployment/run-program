@@ -15,7 +15,11 @@
 #
 # Usage: API_KEY=... ./run-program <program-filename> [--num-parties <n>] [--threshold <t>]
 #                      [--backend avss|honeybadger] [--curve <curve>]
+#                      [--output-retention <s>]
 #                      [--n-clients <n>] [--open [--join-timeout <s>] [--input-timeout <s>]]
+#   --output-retention: how many seconds after the program finished clients can still fetch
+#                their outputs (./run-client --outputs-only), at most 3600. The next job
+#                starts only after that. Default 0: until the job is over.
 #   --n-clients: how many clients (client0..client<n-1>) take part, for a program that
 #                accepts any number of them. Others declare their clients themselves.
 #   --open: let whoever joins first take part (./run-client --client-slot <first>-<last>), instead of
@@ -27,7 +31,7 @@ set -e
 DEFAULT_API_URL="https://ucqjuheb5b.execute-api.eu-north-1.amazonaws.com/prod"
 
 usage() {
-    echo "Usage: $0 <program-filename> [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>] [--n-clients <n>] [--open [--join-timeout <s>] [--input-timeout <s>]]" >&2
+    echo "Usage: $0 <program-filename> [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>] [--output-retention <s>] [--n-clients <n>] [--open [--join-timeout <s>] [--input-timeout <s>]]" >&2
     echo "  e.g.: $0 client_mul.stflb --num-parties 5 --threshold 1" >&2
     exit 1
 }
@@ -41,6 +45,7 @@ THRESHOLD="1"
 BACKEND="honeybadger"
 CURVE="bls12-381"
 N_CLIENTS=""
+OUTPUT_RETENTION="0"
 ADMISSION="pre-registered"
 JOIN_TIMEOUT=""
 INPUT_TIMEOUT=""
@@ -51,6 +56,7 @@ while [ $# -gt 0 ]; do
         --threshold)   THRESHOLD="$2"; shift 2 ;;
         --backend)     BACKEND="$2"; shift 2 ;;
         --curve)       CURVE="$2"; shift 2 ;;
+        --output-retention) OUTPUT_RETENTION="$2"; shift 2 ;;
         --n-clients)   N_CLIENTS="$2"; shift 2 ;;
         --open)        ADMISSION="open"; shift ;;
         --join-timeout)  JOIN_TIMEOUT="$2"; shift 2 ;;
@@ -134,7 +140,7 @@ echo "  admission:   $ADMISSION"
 JOB_PAYLOAD=$(python3 -c "
 import json, sys
 (program_key, num_parties, threshold, backend, curve, n_clients, admission,
- join_timeout, input_timeout) = sys.argv[1:10]
+ join_timeout, input_timeout, output_retention) = sys.argv[1:11]
 payload = {
     'program_key': program_key,
     'num_parties': int(num_parties),
@@ -142,6 +148,7 @@ payload = {
     'backend': backend,
     'curve': curve,
     'admission': admission,
+    'output_retention_s': int(output_retention),
 }
 if n_clients:
     payload['n_clients'] = int(n_clients)
@@ -151,7 +158,7 @@ if input_timeout:
     payload['input_timeout_s'] = int(input_timeout)
 print(json.dumps(payload))
 " "$PROGRAM_KEY" "$NUM_PARTIES" "$THRESHOLD" "$BACKEND" "$CURVE" "$N_CLIENTS" \
-    "$ADMISSION" "$JOIN_TIMEOUT" "$INPUT_TIMEOUT")
+    "$ADMISSION" "$JOIN_TIMEOUT" "$INPUT_TIMEOUT" "$OUTPUT_RETENTION")
 
 SUBMIT_RESPONSE=$(api_call POST /jobs "$JOB_PAYLOAD")
 JOB_ID=$(printf '%s\n' "$SUBMIT_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin)['job_id'])")

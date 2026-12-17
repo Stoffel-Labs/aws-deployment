@@ -27,7 +27,13 @@ DEFAULTS = {
     # slot must be taken and every input sent, or the job fails.
     "join_timeout_s": "1800",
     "input_timeout_s": "3600",
+    # Seconds the coordinator stays up after the program finished, so clients
+    # can still fetch their outputs. The next job waits that long too. "0":
+    # stop it with the job.
+    "output_retention_s": "0",
 }
+
+MAX_OUTPUT_RETENTION_S = 3600
 
 # A job is stopped after 2 hours anyway (see app.py).
 MAX_TIMEOUT_S = 7200
@@ -59,6 +65,10 @@ def handler(event, context):
     if int(job["join_timeout_s"]) > int(job["input_timeout_s"]):
         return _response(400, {"error": "join_timeout_s must not be later than input_timeout_s: "
                                         "both count from the start of the job"})
+
+    retention = job["output_retention_s"]
+    if not (retention.isascii() and retention.isdigit() and int(retention) <= MAX_OUTPUT_RETENTION_S):
+        return _response(400, {"error": f"output_retention_s must be 0-{MAX_OUTPUT_RETENTION_S} seconds"})
 
     job_id = str(uuid.uuid4())
     job["job_id"] = job_id
