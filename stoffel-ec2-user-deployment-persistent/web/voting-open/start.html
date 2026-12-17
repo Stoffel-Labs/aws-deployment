@@ -33,7 +33,7 @@
             <a href="../voting-flex/start.html">flexible voting example</a>, but nobody is
             registered in advance. The first three voters to join take the three seats, each
             either in a browser (no passkey - the tab creates its own key) or with the native
-            <code>stoffel</code> client (with a freshly generated identity), in any mix.
+            <code>stoffel</code> client (with any certificate, also a self-signed one), in any mix.
             The tally runs once all three seats are taken. This page never sees any vote - it
             only calls the deployment's <code>POST /executions</code> API.
           </p>

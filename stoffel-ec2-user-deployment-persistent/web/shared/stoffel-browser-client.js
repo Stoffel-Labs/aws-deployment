@@ -173,9 +173,10 @@ export class StoffelBrowserClient {
    * @param {"pre-registered"|"open"} [options.admission] how the execution admits clients.
    *   `"pre-registered"` (the default) binds a registered passkey with one WebAuthn prompt.
    *   `"open"` binds without any prompt: the session's own ECDSA key is this client's identity,
-   *   and the coordinator gives it a free client slot (see `browser_bind_open_identity`)
-   * @param {number} [options.clientSlot] open admission only: the slot to ask for instead of
-   *   the lowest free one
+   *   and the coordinator gives it a free one of `clientSlots` (see `browser_bind_open_identity`)
+   * @param {{first: number, last: number}} [options.clientSlots] open admission only, and
+   *   required there: the client slots this client can use, both included. It gets the lowest
+   *   free one of them. What each slot is for is up to the program
    */
   constructor({
     executionId,
@@ -187,13 +188,16 @@ export class StoffelBrowserClient {
     persistence,
     identity,
     admission = "pre-registered",
-    clientSlot,
+    clientSlots,
   }) {
     if (admission !== "pre-registered" && admission !== "open") {
       throw new Error(`unknown admission "${admission}" - expected "pre-registered" or "open"`);
     }
+    if (admission === "open" && !clientSlots) {
+      throw new Error("open admission needs clientSlots, the slots this client can use");
+    }
     this.admission = admission;
-    this.clientSlot = clientSlot;
+    this.clientSlots = clientSlots;
     this.executionId = executionId;
     this.coordinatorUrl = coordinatorUrl;
     this.partyUrls = partyUrls;
@@ -332,8 +336,8 @@ export class StoffelBrowserClient {
   }
 
   /** The bind requests for an open execution: no prompt and no registered identity. The
-   * session's ECDSA key is the identity and signs the bind; the coordinator binds it to a free
-   * client slot (or `clientSlot`), and each party binds the same session. */
+   * session's ECDSA key is the identity and signs the bind; the coordinator binds it to the
+   * lowest free slot of `clientSlots`, and each party binds the same session. */
   async _openBindRequests(executionIdBytes) {
     const material = await this.identity.getOpenBindMaterial(this.executionId);
     const signature = toBytesArray(
@@ -348,7 +352,7 @@ export class StoffelBrowserClient {
     return {
       material,
       bindMethod: "browser_bind_open_identity",
-      coordinatorParams: { ...params, client_slot: this.clientSlot ?? null },
+      coordinatorParams: { ...params, client_slots: this.clientSlots },
       partyParams: () => params,
     };
   }

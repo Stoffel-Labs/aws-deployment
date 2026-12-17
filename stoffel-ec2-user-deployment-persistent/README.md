@@ -233,11 +233,14 @@ native client, in any mix. The parties wait until all three seats are taken.
   There is no passkey prompt: the tab generates its own key, which becomes the
   voter's identity and takes the next free seat. The key is kept in the browser's
   site data, so a reload keeps the seat. `&slot=<n>` asks for a particular seat.
-- **Native voters** run `./vote-native` with `--open`. The client generates a
-  fresh identity and takes the next free seat, or `--seat <n>`:
+- **Native voters** run `./vote-native` with `--any-seat` to take the next free seat,
+  or with `--seat <n>`. Any certificate will do, also a self-signed one nobody has
+  registered, but each voter needs their own. `--client <name>` uses one from
+  `../ids`; to make a new one, see "Open admission" in
+  `../stoffel-ec2-user-deployment/README.md`:
 
   ```sh
-  ./vote-native <execution-id> 1 --open
+  ./vote-native <execution-id> 1 --any-seat --cert me.crt --key me.der
   ```
 
 Open admission authenticates nobody: anyone who has the link, or can reach the

@@ -16,16 +16,19 @@
 # Requires ../StoffelVM/target/release/stoffel (cargo build --release in ../StoffelVM/)
 # and ../programs/voting.stflb matching what's staged (./build-programs).
 #
-# Open elections (web/voting-open/start.html) name no voters: with --open, this voter needs no
-# identity from ../ids - the client generates a fresh one - and takes whichever seat is free
-# (or --seat, if that one is), first come, first served, like the browser voters.
+# Open elections (web/voting-open/start.html) name no voters: with --any-seat, this voter
+# takes whichever seat is free (or --seat, if that one is), first come, first served, like the browser
+# voters. Any certificate will do, also a self-signed one nobody has registered, but each voter
+# needs their own: one certificate gets one seat.
 #
-# Usage: ./vote-native <execution-id> <1|0> [--client <name>] [--seat <n>] [--open]
+# Usage: ./vote-native <execution-id> <1|0> [--client <name> | --cert <file> --key <file>]
+#                      [--seat <n> | --any-seat]
 #   --client  identity in ../ids/pub/clients/<name>.crt + ../ids/priv/clients/<name>.der
-#             (default: client0); must be the one the operator page admitted
-#   --seat    the voter's seat (default: 2, the native seat on the operator page; with
-#             --open, default: any free seat)
-#   --open    join an open election with a freshly generated identity (no --client)
+#             (default: client0, but none with --any-seat); in an election with
+#             registered voters, must be the one the operator page admitted
+#   --cert, --key  any other identity: a DER certificate and its PKCS#8 DER key
+#   --seat    the voter's seat (default: 2, the native seat on the operator page)
+#   --any-seat  take any free seat
 set -e
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -33,7 +36,7 @@ DEFAULT_WEB_URL=$(sed -n 's/^DEFAULT_WEB_URL="\(.*\)"$/\1/p' "$DIR/run-program")
 WEB_URL="${WEB_URL:-$DEFAULT_WEB_URL}"
 
 usage() {
-    echo "Usage: $0 <execution-id> <1|0> [--client <name>] [--seat <n>] [--open]" >&2
+    echo "Usage: $0 <execution-id> <1|0> [--client <name> | --cert <file> --key <file>] [--seat <n> | --any-seat]" >&2
     exit 1
 }
 
@@ -42,24 +45,36 @@ EXECUTION_ID="$1"
 VOTE="$2"
 shift 2
 CLIENT=""
+CERT=""
+KEY=""
 SEAT=""
-OPEN=0
+ANY_SEAT=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --client) CLIENT="$2"; shift 2 ;;
+        --cert) CERT="$2"; shift 2 ;;
+        --key) KEY="$2"; shift 2 ;;
         --seat) SEAT="$2"; shift 2 ;;
-        --open) OPEN=1; shift ;;
+        --any-seat) ANY_SEAT=1; shift ;;
         *) echo "Unknown option: $1" >&2; usage ;;
     esac
 done
-if [ "$OPEN" = 1 ]; then
-    if [ -n "$CLIENT" ]; then
-        echo "ERROR: --open uses a freshly generated identity; drop --client" >&2
+if [ "$ANY_SEAT" = 1 ]; then
+    [ -z "$SEAT" ] || { echo "ERROR: pass either --seat or --any-seat" >&2; exit 1; }
+else
+    [ -n "$CERT$KEY" ] || CLIENT="${CLIENT:-client0}"
+    SEAT="${SEAT:-2}"
+fi
+if [ -n "$CLIENT" ]; then
+    if [ -n "$CERT$KEY" ]; then
+        echo "ERROR: pass either --client or --cert and --key" >&2
         exit 1
     fi
-else
-    CLIENT="${CLIENT:-client0}"
-    SEAT="${SEAT:-2}"
+    CERT="$DIR/../ids/pub/clients/$CLIENT.crt"
+    KEY="$DIR/../ids/priv/clients/$CLIENT.der"
+elif [ -z "$CERT" ] || [ -z "$KEY" ]; then
+    echo "ERROR: name your certificate with --client, or with --cert and --key" >&2
+    exit 1
 fi
 
 if ! echo "$EXECUTION_ID" | grep -qE '^[0-9a-f]{64}$'; then
@@ -70,7 +85,7 @@ case "$VOTE" in
     0|1) ;;
     *) echo "ERROR: the vote must be 1 (yes) or 0 (no)" >&2; exit 1 ;;
 esac
-if [ -n "$SEAT" ] || [ "$OPEN" = 0 ]; then
+if [ "$ANY_SEAT" = 0 ]; then
     case "$SEAT" in
         ''|*[!0-9]*) echo "ERROR: --seat must be a number" >&2; exit 1 ;;
     esac
@@ -79,13 +94,7 @@ fi
 BINARY="$DIR/../StoffelVM/target/release/stoffel"
 PROGRAM_PATH="$DIR/../programs/voting.stflb"
 COORD_CERT="$DIR/../ids/pub/coord.crt"
-REQUIRED="$BINARY $PROGRAM_PATH $COORD_CERT"
-if [ "$OPEN" = 0 ]; then
-    CERT="$DIR/../ids/pub/clients/$CLIENT.crt"
-    KEY="$DIR/../ids/priv/clients/$CLIENT.der"
-    REQUIRED="$REQUIRED $CERT $KEY"
-fi
-for FILE in $REQUIRED; do
+for FILE in "$BINARY" "$PROGRAM_PATH" "$COORD_CERT" "$CERT" "$KEY"; do
     if [ ! -f "$FILE" ]; then
         echo "ERROR: $FILE not found" >&2
         exit 1
@@ -119,18 +128,16 @@ N_PARTIES=$(echo "$ENDPOINTS" | sed -n 2p)
 SERVERS=$(echo "$ENDPOINTS" | sed -n 3p)
 THRESHOLD="${THRESHOLD:-1}"
 
-# How this voter is admitted: a registered identity on a fixed seat, or (--open) a fresh
-# identity that binds a free seat - --client-slot only when a seat was asked for.
-if [ "$OPEN" = 1 ]; then
-    set -- --open
-    [ -n "$SEAT" ] && set -- "$@" --client-slot "$SEAT"
-    WHO="a fresh identity (seat ${SEAT:-any free})"
-    LOG_NAME="native-open-$$"
+# The voter takes one particular seat or leaves the choice to the coordinator.
+WHO="${CLIENT:-$CERT}"
+LOG_NAME="native-$(basename "$WHO" .crt)"
+if [ "$ANY_SEAT" = 1 ]; then
+    # voting.stflb has three seats, 0 to 2.
+    set -- --cert "$CERT" --key "$KEY" --client-slot 0-2
 else
     set -- --cert "$CERT" --key "$KEY" --client-slot "$SEAT"
-    WHO="$CLIENT (seat $SEAT)"
-    LOG_NAME="native-$CLIENT"
 fi
+WHO="$WHO (seat ${SEAT:-any free})"
 
 LOG_DIR="$DIR/client-logs/$EXECUTION_ID"
 LOG="$LOG_DIR/$LOG_NAME.log"
@@ -150,7 +157,6 @@ RUST_BACKTRACE=1 "$BINARY" run-node \
     --execution-id "$EXECUTION_ID" \
     "$@" \
     --inputs "$VOTE" \
-    --outputs 1 \
     > "$LOG" 2>&1 || {
     echo "ERROR: the native client failed; last lines of $LOG:" >&2
     tail -n 20 "$LOG" >&2

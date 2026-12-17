@@ -106,7 +106,11 @@ async function unlockIdentity() {
     // wanting the narrower guarantee would omit this (memory-only is the library default).
     persistence: "indexeddb",
     admission,
-    clientSlot: requestedSlot,
+    // Every seat casts the same kind of ballot, so any of them will do.
+    clientSlots: {
+      first: requestedSlot ?? 0,
+      last: requestedSlot ?? VOTER_COUNT - 1,
+    },
   });
   await client.connect({ onWaiting: () => setNetwork("Waiting for MPC services") });
 
