@@ -8,6 +8,7 @@ SUCCEEDED/FAILED payload) or from the state machine's shared failure path
 (outcome = a synthetic {"status": "FAILED", "error": <Step Functions error
 info>} built from a caught StartJob/CheckJobStatus/FinishJob exception).
 """
+import json
 import os
 from datetime import datetime, timezone
 
@@ -38,6 +39,15 @@ def stop_coordinator():
         print(f"WARNING: failed to send stop command to coordinator: {e}", flush=True)
 
 
+def describe_error(error):
+    """The message of the exception a Lambda raised, out of the
+    {"Error", "Cause"} object Step Functions caught; anything else as it is."""
+    try:
+        return json.loads(error["Cause"])["errorMessage"]
+    except (TypeError, KeyError, ValueError):
+        return str(error)
+
+
 def handler(event, context):
     job = event["job"]
     job_id = job["job_id"]
@@ -52,7 +62,7 @@ def handler(event, context):
     set_parts = ["#status = :status", "finished_at = :finished_at"]
     if error:
         expr_names["#error"] = "error"
-        expr_values[":error"] = str(error)
+        expr_values[":error"] = describe_error(error)
         set_parts.append("#error = :error")
 
     jobs_table.update_item(

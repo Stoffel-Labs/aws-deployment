@@ -30,7 +30,7 @@ RESPONSE=$(curl -sf "$API_URL/jobs/$JOB_ID/logs" -H "x-api-key: $API_KEY") || {
     exit 1
 }
 
-FORMATTED=$(echo "$RESPONSE" | python3 -c "
+FORMATTED=$(printf '%s\n' "$RESPONSE" | python3 -c "
 import json
 import sys
 

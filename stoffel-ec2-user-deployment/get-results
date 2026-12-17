@@ -38,7 +38,7 @@ while :; do
         echo "ERROR: curl failed (exit $?) fetching status for $JOB_ID" >&2
         exit 1
     }
-    STATUS=$(echo "$STATUS_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status', ''))")
+    STATUS=$(printf '%s\n' "$STATUS_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status', ''))")
     echo "Job $JOB_ID status: $STATUS"
     case "$STATUS" in
         SUCCEEDED|FAILED) break ;;
@@ -52,7 +52,7 @@ RESPONSE=$(curl -sf "$API_URL/jobs/$JOB_ID/logs" -H "x-api-key: $API_KEY") || {
     exit 1
 }
 
-echo "$RESPONSE" | python3 -c "
+printf '%s\n' "$RESPONSE" | python3 -c "
 import csv, json, re, sys
 
 data = json.load(sys.stdin)

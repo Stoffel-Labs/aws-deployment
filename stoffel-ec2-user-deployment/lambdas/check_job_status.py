@@ -9,6 +9,7 @@ long-lived compute of its own (the "waiting" happens in Step Functions' Wait
 state, not in a running process).
 """
 import os
+import re
 import time
 
 import boto3
@@ -21,6 +22,12 @@ PARTY_INSTANCE_IDS = os.environ["PARTY_INSTANCE_IDS"].split(",")
 INSPECT_CMD = (
     f'docker inspect --format "{{{{.State.Status}}}} {{{{.State.ExitCode}}}}" {CONTAINER_NAME} '
     '2>/dev/null || echo "missing -1"'
+)
+# After the status line, the reason a party that exited with an error gave.
+INSPECT_CMD = (
+    f'STATUS=$({INSPECT_CMD}); echo "$STATUS"; case "$STATUS" in "exited 0") ;; exited*) '
+    f"docker logs {CONTAINER_NAME} 2>&1 | grep -E '^Error: |^Execution error|failed: ' "
+    "| tail -n 1 | cut -c1-500 ;; esac"
 )
 
 
@@ -63,15 +70,22 @@ def handler(event, context):
 
     still_running = False
     failures = []
+    reasons = []
     for i, (instance_id, command_id) in enumerate(zip(instance_ids, command_ids)):
         output = poll_ssm(instance_id, command_id)
         if not output:
             still_running = True
             continue
-        status, _, exit_code = output.strip().partition(" ")
+        status_line, _, reason = output.strip().partition("\n")
+        status, _, exit_code = status_line.strip().partition(" ")
         if status == "exited":
             if exit_code not in ("0", ""):
                 failures.append(f"party{i}: exit {exit_code}")
+                # The parties mostly fail for the same reason: drop the
+                # "[party <rank>] " they put in front and report it once.
+                reason = re.sub(r"^\[party \d+\] ", "", reason.strip())
+                if reason and reason not in reasons:
+                    reasons.append(reason)
         elif status == "missing":
             # StartJob only returns once every node's `docker run -d` has
             # succeeded, and the containers are not auto-removed, so a missing
@@ -85,5 +99,5 @@ def handler(event, context):
     if still_running:
         return {"job_status": "RUNNING"}
     if failures:
-        return {"job_status": "FAILED", "error": "; ".join(failures)}
+        return {"job_status": "FAILED", "error": "; ".join(reasons + failures)}
     return {"job_status": "SUCCEEDED"}

@@ -79,23 +79,23 @@ api_call() {
         echo "  Try running with -v manually against \$API_URL to see the raw connection/TLS error." >&2
         exit 1
     fi
-    HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
-    BODY=$(echo "$RESPONSE" | sed '$d')
+    HTTP_CODE=$(printf '%s\n' "$RESPONSE" | tail -n1)
+    BODY=$(printf '%s\n' "$RESPONSE" | sed '$d')
     case "$HTTP_CODE" in
         2??) ;;
         *)
             echo "ERROR: $METHOD $URL_PATH returned HTTP $HTTP_CODE:" >&2
-            echo "$BODY" >&2
+            printf '%s\n' "$BODY" >&2
             exit 1
             ;;
     esac
-    echo "$BODY"
+    printf '%s\n' "$BODY"
 }
 
 echo "Requesting presigned upload URL..."
 PRESIGN_RESPONSE=$(api_call POST /programs/presign)
-UPLOAD_URL=$(echo "$PRESIGN_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin)['upload_url'])")
-PROGRAM_KEY=$(echo "$PRESIGN_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin)['program_key'])")
+UPLOAD_URL=$(printf '%s\n' "$PRESIGN_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin)['upload_url'])")
+PROGRAM_KEY=$(printf '%s\n' "$PRESIGN_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin)['program_key'])")
 
 echo "Uploading $(basename "$PROGRAM") to S3 ($PROGRAM_KEY)..."
 # Must match the ContentType the presign Lambda signed the URL with
@@ -147,7 +147,7 @@ print(json.dumps(payload))
 " "$PROGRAM_KEY" "$NUM_PARTIES" "$THRESHOLD" "$BACKEND" "$CURVE" "$N_INPUTS" "$N_INPUT_CLIENTS" "$CLIENT_INPUT_COUNT")
 
 SUBMIT_RESPONSE=$(api_call POST /jobs "$JOB_PAYLOAD")
-JOB_ID=$(echo "$SUBMIT_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin)['job_id'])")
+JOB_ID=$(printf '%s\n' "$SUBMIT_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin)['job_id'])")
 echo "Job submitted: $JOB_ID"
 
 echo "Waiting for the job to start running..."
@@ -155,8 +155,8 @@ echo "Waiting for the job to start running..."
 # execution ID follow once every container is up, so wait for those too.
 while :; do
     STATUS_RESPONSE=$(api_call GET "/jobs/$JOB_ID")
-    STATUS=$(echo "$STATUS_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status', ''))")
-    HAS_ENDPOINTS=$(echo "$STATUS_RESPONSE" | python3 -c "import json,sys; d=json.load(sys.stdin); print('yes' if d.get('endpoints') and d.get('execution_id') else '')")
+    STATUS=$(printf '%s\n' "$STATUS_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status', ''))")
+    HAS_ENDPOINTS=$(printf '%s\n' "$STATUS_RESPONSE" | python3 -c "import json,sys; d=json.load(sys.stdin); print('yes' if d.get('endpoints') and d.get('execution_id') else '')")
     case "$STATUS" in
         QUEUED)
             echo "Job $JOB_ID is still QUEUED..."
@@ -171,7 +171,7 @@ while :; do
 done
 
 echo ""
-echo "$STATUS_RESPONSE" | python3 -m json.tool
+printf '%s\n' "$STATUS_RESPONSE" | python3 -m json.tool
 echo ""
 
 if [ "$STATUS" = "FAILED" ]; then
@@ -183,7 +183,7 @@ echo "Job $JOB_ID is $STATUS."
 
 if [ -n "$HAS_ENDPOINTS" ]; then
     # Everything ./run-client needs for this job.
-    echo "$STATUS_RESPONSE" | python3 -c "
+    printf '%s\n' "$STATUS_RESPONSE" | python3 -c "
 import json, sys
 d = json.load(sys.stdin)
 e = d['endpoints']

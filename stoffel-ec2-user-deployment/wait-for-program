@@ -27,7 +27,7 @@ while :; do
         echo "ERROR: curl failed (exit $?) fetching status for $JOB_ID" >&2
         exit 1
     }
-    STATUS=$(echo "$RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status', ''))")
+    STATUS=$(printf '%s\n' "$RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status', ''))")
     echo "Job $JOB_ID status: $STATUS"
     case "$STATUS" in
         SUCCEEDED|FAILED) break ;;
@@ -36,7 +36,7 @@ while :; do
 done
 
 echo ""
-echo "$RESPONSE" | python3 -m json.tool
+printf '%s\n' "$RESPONSE" | python3 -m json.tool
 echo ""
 
 if [ "$STATUS" = "FAILED" ]; then
