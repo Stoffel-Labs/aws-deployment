@@ -41,7 +41,7 @@ the slots go to whoever joins first, without registering anyone beforehand:
 
 ```sh
 ./run-program ../programs/voting.stflb --open
-./run-client --client-slot 0 --cert me.crt --key me.der 1     # each voter, with their own slot and certificate
+./run-client --client-slot 0-2 --cert me.crt --key me.der 1     # each voter, with their own certificate
 ```
 
 Any certificate will do, also a self-signed one. To make one:
@@ -52,9 +52,12 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
 openssl pkcs8 -topk8 -nocrypt -in me.pem -outform DER -out me.der
 ```
 
-`--client-slot` is the client slot of the program to take. The program fixes what
-each slot sends and receives.
-One certificate gets one slot. `./run-client 0 --client-slot 2 1` uses `client0`
+`--client-slot` names one slot, such as `3`, or a range, such as `0-2`, of which the
+client gets the lowest free one. The program fixes what each slot sends and
+receives, so it should number clients with the same role consecutively: all slots
+of a range have to take the same inputs, or all be output-only. Their outputs may
+differ.
+One certificate gets one slot. `./run-client 0 --client-slot 0-2 1` uses `client0`
 of `../ids`.
 
 The program runs as soon as every slot is taken and every input has arrived.

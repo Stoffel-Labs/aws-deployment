@@ -12,8 +12,10 @@
 #        ./run-client --cert <file> --key <file> [inputs [client_slot]] [options]
 #   <client_id>: use client<client_id> of ../ids; --cert/--key: use any other
 #                certificate (DER) and its key (PKCS#8 DER)
-#   --client-slot: the client slot of the program to take (default: <client_id>). The program
-#                  fixes what it sends and receives. With --cert, it is required.
+#   --client-slot: the client slot of the program to take (default: <client_id>): one, e.g. 3,
+#                  or the lowest free one of a range, e.g. 1-5. The program fixes what each
+#                  slot sends and receives. All slots of a range have to take the same inputs;
+#                  their outputs may differ. Required with --cert.
 #
 #   Who may take part is up to the job: by default client<i> in slot i. In one started with
 #   ./run-program --open anyone may, also with a self-signed certificate nobody has
@@ -21,12 +23,12 @@
 #
 #   Input client:  ./run-client 0 "1 2 3"
 #   Output-only:   ./run-client 0
-#   Open job:      ./run-client --client-slot 2 --cert me.crt --key me.der "1 2 3"
+#   Open job:      ./run-client --client-slot 0-2 --cert me.crt --key me.der "1 2 3"
 
 set -e
 
 usage() {
-    echo "Usage: $0 <client_id> | --cert <file> --key <file> [inputs [client_slot]] [--client-slot <slot>]" >&2
+    echo "Usage: $0 <client_id> | --cert <file> --key <file> [inputs [client_slot]] [--client-slot <slot> | <first>-<last>]" >&2
     exit 1
 }
 
@@ -77,7 +79,7 @@ elif [ -z "$CERT" ] || [ -z "$KEY" ]; then
     usage
 fi
 if [ -z "$CLIENT_SLOT" ]; then
-    echo "ERROR: say which slot to take: --client-slot <slot>" >&2
+    echo "ERROR: say which slot to take: --client-slot <slot>, or --client-slot <first>-<last>" >&2
     usage
 fi
 for FILE in "$CERT" "$KEY"; do

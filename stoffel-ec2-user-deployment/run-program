@@ -18,7 +18,7 @@
 #                      [--n-clients <n>] [--open [--join-timeout <s>] [--input-timeout <s>]]
 #   --n-clients: how many clients (client0..client<n-1>) take part, for a program that
 #                accepts any number of them. Others declare their clients themselves.
-#   --open: let whoever joins first take part (./run-client --client-slot <slot>), instead of
+#   --open: let whoever joins first take part (./run-client --client-slot <first>-<last>), instead of
 #           client0, client1, ... The job fails if not everyone has joined within
 #           --join-timeout (default 1800) or sent their inputs within --input-timeout
 #           (default 3600), both in seconds from the start of the job.
@@ -207,7 +207,7 @@ print(f'PROGRAM={program}')
 print('JOB_ID=' + d['job_id'])
 " "$(cd "$(dirname "$PROGRAM")" && pwd)/$(basename "$PROGRAM")" "$NUM_PARTIES" "$THRESHOLD" "$BACKEND" "$CURVE" > client-env.sh
     if [ "$ADMISSION" = open ]; then
-        echo "Wrote client-env.sh - run your clients now, e.g. ./run-client --client-slot <slot> --cert <file> --key <file> \"<inputs>\"."
+        echo "Wrote client-env.sh - run your clients now, e.g. ./run-client --client-slot <first>-<last> --cert <file> --key <file> \"<inputs>\"."
     else
         echo "Wrote client-env.sh - run your clients now, e.g. ./run-client 0 \"<inputs>\"."
     fi
