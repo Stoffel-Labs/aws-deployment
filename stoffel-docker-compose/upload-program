@@ -1,7 +1,7 @@
 #!/bin/sh
-# Stage a compiled program for the standing mesh: content-address it (the
-# digest StandingProgramCatalog::load derives from its bytes) and copy it to
-# state/standing/programs/, which every party mounts at --program-dir.
+# Stage a compiled program for the standing mesh: copy it to
+# state/standing/programs/<program id>.stflb, which every party mounts at
+# --program-dir. The program ID is a hash of the file.
 #
 # Never touches the running containers. Standing nodes load their program
 # catalog once at startup, so the program only becomes runnable after the
@@ -14,11 +14,8 @@ set -e
 
 resolve_program "${1:?Usage: $0 <program>}"
 
-PROGRAM_ID=$(program_id || true)
-if [ -z "$PROGRAM_ID" ]; then
-    echo "ERROR: could not derive a program ID for $PROGRAM_PATH" >&2
-    exit 1
-fi
+INFO=$(standing_program_info)
+PROGRAM_ID="${INFO%% *}"
 
 mkdir -p "$STANDING_STATE/programs"
 cp "$PROGRAM_PATH" "$STANDING_STATE/programs/${PROGRAM_ID}.stflb"
@@ -27,4 +24,4 @@ echo "Staged $PROGRAM_BASENAME as state/standing/programs/${PROGRAM_ID}.stflb"
 echo "  program id: $PROGRAM_ID"
 echo ""
 echo "Not runnable yet - standing nodes load their program catalog at startup."
-echo "Run ./deploy to pick it up, then: ./run $PROGRAM_BASENAME [...]"
+echo "Run ./deploy to pick it up, then: ./run $PROGRAM_BASENAME"

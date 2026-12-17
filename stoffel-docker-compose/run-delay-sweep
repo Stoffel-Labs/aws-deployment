@@ -11,7 +11,7 @@
 # --num-clients, --client-input-count, --num-nodes, --threshold are passed
 # through to run-with-clients as <N>, --client-input-count, --num-parties,
 # and --threshold respectively (same defaults as run-with-clients: 1 client,
-# 1 input/client, 4 parties, threshold 1). Any other option (e.g. --no-coord,
+# 1 input/client, 4 parties, threshold 1). Any other option (e.g.
 # --backend) is passed through to run-with-clients unchanged.
 
 set -e

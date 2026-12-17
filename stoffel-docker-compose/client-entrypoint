@@ -13,4 +13,4 @@ fi
 # Certificate trust flags for the cluster's --cohort-trust (set by
 # gen-docker-compose); intentionally word-split.
 # shellcheck disable=SC2086
-exec /app/stoffel-run "$@" ${STOFFEL_COHORT_TRUST_ARGS:-}
+exec /app/stoffel run-node "$@" ${STOFFEL_COHORT_TRUST_ARGS:-}

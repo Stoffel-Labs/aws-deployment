@@ -2,26 +2,24 @@
 # Start an execution for N input clients and run all N clients in parallel.
 #
 #   one-off (default): starts a fresh cluster with ./run-nodes (any run-nodes
-#     option, e.g. --no-coord or --num-parties, is passed through), waits for
+#     option, e.g. --num-parties, is passed through), waits for
 #     the parties to listen, then starts the clients.
-#   --standing: admits a new execution on the running standing mesh with
-#     ./run (deploy it first with ./deploy), then starts the clients.
+#   --standing: starts a new execution on the running standing mesh with
+#     ./run (deploy it first with ./deploy), then starts the clients. <N> has to
+#     be the number of clients the program has.
 #
 # The i-th client (0-indexed) is invoked as:
-#   run-client i "i,i,...,i" i*COUNT
-# where "i,i,...,i" repeats i COUNT times (COUNT = --client-input-count,
-# default 1) and i*COUNT is the first of that client's input slots. COUNT
-# must match the per-client input count the program's manifest declares.
+#   run-client i "i,i,...,i"
+# with as many inputs as the program takes from client slot i.
 #
 # Each client's output is timestamped to the millisecond and saved to
 # client-logs/<run>/client<i>.log, where <run> is the one-off run's RUN_TS
 # (matching logs/one-off/ and profiles/) or the standing execution ID. The
 # script returns once every client has exited.
 #
-# Usage: ./run-with-clients <program> <N> [--client-input-count <n>] [--client-delay <ms>]
+# Usage: ./run-with-clients <program> <N> [--client-delay <ms>]
 #                           [--standing [--entry <name>]] [run-nodes options...]
-#   e.g. ./run-with-clients client_mul 4 --client-input-count 3 --loss 5
-#        ./run-with-clients client_mul 2 --no-coord
+#   e.g. ./run-with-clients client_mul 2 --loss 5
 #        ./run-with-clients client_mul 2 --standing
 #
 # --client-delay shapes each client's own traffic; --delay (or its alias
@@ -31,7 +29,7 @@ set -e
 . "$(dirname "$0")/common"
 
 usage() {
-    echo "Usage: $0 <program> <N> [--client-input-count <n>] [--client-delay <ms>] [--standing [--entry <name>]] [run-nodes options...]" >&2
+    echo "Usage: $0 <program> <N> [--client-delay <ms>] [--standing [--entry <name>]] [run-nodes options...]" >&2
     exit 1
 }
 
@@ -39,7 +37,6 @@ PROGRAM="${1:?$(usage)}"; shift
 N="${1:?$(usage)}"; shift
 case "$N" in ''|*[!0-9]*) echo "Invalid N: $N" >&2; usage ;; esac
 
-CLIENT_INPUT_COUNT=1
 CLIENT_DELAY=""
 STANDING=0
 ENTRY=""
@@ -48,7 +45,6 @@ REST_COUNT=$#
 i=0
 while [ "$i" -lt "$REST_COUNT" ]; do
     case "$1" in
-        --client-input-count) CLIENT_INPUT_COUNT="$2"; shift 2; i=$((i + 2)) ;;
         --client-delay)       CLIENT_DELAY="$2";       shift 2; i=$((i + 2)) ;;
         --standing)           STANDING=1;              shift;   i=$((i + 1)) ;;
         --entry)              ENTRY="$2";              shift 2; i=$((i + 2)) ;;
@@ -56,31 +52,36 @@ while [ "$i" -lt "$REST_COUNT" ]; do
         *)                    set -- "$@" "$1";        shift;   i=$((i + 1)) ;;
     esac
 done
-case "$CLIENT_INPUT_COUNT" in ''|*[!0-9]*) echo "Invalid --client-input-count: $CLIENT_INPUT_COUNT" >&2; usage ;; esac
 
 if [ "$STANDING" = 1 ]; then
     if [ $# -gt 0 ]; then
         echo "ERROR: $* only applies to one-off runs - a standing mesh's topology is set by ./deploy" >&2
         exit 1
     fi
-    "$DIR/run" "$PROGRAM" --n-clients "$N" ${ENTRY:+--entry "$ENTRY"}
+    "$DIR/run" "$PROGRAM" ${ENTRY:+--entry "$ENTRY"}
     MODE=standing
-    RUN_NAME=$(cat "$STANDING_STATE/last-execution-id")
+    . "$STANDING_STATE/last-run"
+    RUN_NAME="$EXECUTION_ID"
+    SLOTS=$(echo "$CLIENT_IO" | tr , '\n' | grep -c : || true)
+    if [ "$N" != "$SLOTS" ]; then
+        "$DIR/cancel" >&2 || true
+        echo "ERROR: $PROGRAM has $SLOTS client(s), got $N" >&2
+        exit 1
+    fi
 else
     [ -n "$ENTRY" ] && { echo "ERROR: --entry only applies with --standing" >&2; exit 1; }
-    "$DIR/run-nodes" "$PROGRAM" --n-input-clients "$N" --client-input-count "$CLIENT_INPUT_COUNT" "$@"
+    "$DIR/run-nodes" "$PROGRAM" --n-input-clients "$N" "$@"
     MODE=one-off
     . "$ONE_OFF_STATE/env"
     RUN_NAME="$RUN_TS"
 
     # Clients retry their first dial only briefly, so wait until every
-    # party's client-facing port is listening (RPC with a coordinator, QUIC
-    # without) rather than guessing a fixed delay. A party that doesn't come
+    # party's client-facing port is listening rather than guessing a fixed delay. A party that doesn't come
     # up in time is left for the client's own error to report.
     p=0
     DEADLINE=$(($(date +%s) + 120))
     while [ "$p" -lt "$NUM_PARTIES" ]; do
-        if [ "$WITH_COORD" = 1 ]; then PORT=$((16180 + p)); elif [ "$p" -eq 0 ]; then PORT=10000; else PORT=$((9000 + p)); fi
+        PORT=$((16180 + p))
         until compose_one_off exec -T "party$p" sh -c "ss -tuln 2>/dev/null | grep -q ':$PORT ' || netstat -tuln 2>/dev/null | grep -q ':$PORT '" 2>/dev/null; do
             if [ "$(date +%s)" -ge "$DEADLINE" ]; then
                 echo "Warning: party$p port $PORT not listening after 120s; starting clients anyway" >&2
@@ -107,11 +108,12 @@ i=0
 while [ "$i" -lt "$N" ]; do
     INPUTS=""
     j=0
+    CLIENT_INPUT_COUNT=$(echo "$CLIENT_IO" | cut -d, -f"$((i + 1))" | cut -d: -f1)
     while [ "$j" -lt "$CLIENT_INPUT_COUNT" ]; do
         INPUTS="${INPUTS:+$INPUTS,}$i"
         j=$((j + 1))
     done
-    set -- "$i" "$INPUTS" "$((i * CLIENT_INPUT_COUNT))" --program "$PROGRAM" "--$MODE"
+    set -- "$i" "$INPUTS" --program "$PROGRAM" "--$MODE"
     [ -n "$CLIENT_DELAY" ] && set -- "$@" --delay "$CLIENT_DELAY"
     "$DIR/run-client" "$@" 2>&1 | CLIENT_LOG_FILE="$CLIENT_LOG_DIR/client$i.log" perl -MTime::HiRes=gettimeofday -ne '
         BEGIN { open($fh, ">", $ENV{CLIENT_LOG_FILE}) or die $!; $fh->autoflush(1); }

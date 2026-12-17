@@ -18,6 +18,8 @@
 # mount it in place of ../ids:
 #   pub/cohort-ca.crt              stoffel-ca's root (DER), pinned by every process
 #   pub/coord.crt, priv/coord.der  coordinator, issued for DNS name "coordinator"
+#   pub/operator.crt,              operator, who submits executions to a standing
+#   priv/operator.der              mesh (./run)
 #   pub/nodes/node<i>.crt,         party i, issued for DNS name "party<i>" (its
 #   priv/nodes/node<i>.der         compose service name)
 #   pub/clients/client<i>.crt,     client i, issued by stoffel-ca

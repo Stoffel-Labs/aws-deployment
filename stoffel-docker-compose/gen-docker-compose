@@ -2,19 +2,16 @@
 """Generate the docker-compose.yml for a local Stoffel cluster.
 
 Usage:
-  ./gen-docker-compose --mode one-off [--no-coord] --num-parties <n> --threshold <t> [-o <file>]
+  ./gen-docker-compose --mode one-off --num-parties <n> --threshold <t> [-o <file>]
   ./gen-docker-compose --mode standing --num-parties <n> --threshold <t> --pool-id <64-hex>
                        [--reservoir-burst-capacity <n>] [-o <file>]
 
 Modes:
   one-off             Coordinator started with --one-off, parties run one program
                       through entrypoint.sh and exit afterwards. Fresh per run.
-  one-off --no-coord  Same, but no coordinator: parties collect client inputs
-                      directly (--wait-for-clients) and clients dial the parties'
-                      QUIC endpoints instead of their RPC ports.
   standing            Long-lived coordinator (no --one-off) and every party running
-                      `stoffel-run --standing-node`; executions are admitted later
-                      through each party's control directory (see ./run).
+                      `stoffel run-node --standing-node`; executions are submitted
+                      to the coordinator later (see ./run).
 
 Writes state/<mode>/docker-compose.yml by default ('-o -' for stdout). run-nodes and
 deploy call this automatically. Bind mounts use absolute paths, since the file lives
@@ -28,12 +25,11 @@ Either way clients reach the coordinator and parties by their service names
 (coordinator, party<i>), which the pinned certificates carry.
 
 Per-run settings (program, client roster, netem, ...) are not baked in: they're read
-from the environment at `docker compose up` time, which run-nodes sets. The one
-exception is the one-off coordinator's --n-inputs/--output-clients, computed here from
-STOFFEL_EXPECTED_CLIENTS and STOFFEL_CLIENT_INPUT_COUNT (run-nodes exports both first).
+from the environment at `docker compose up` time, which run-nodes sets.
 """
 
 import argparse
+import hashlib
 import os
 import sys
 
@@ -147,7 +143,7 @@ def client_service(mode: str, profile_build: bool):
         "    cap_add: [NET_ADMIN]",
         "    environment:",
         '      NET_DELAY: "${NET_DELAY:-}"',
-        "      # Appended to every stoffel-run invocation by client-entrypoint.",
+        "      # Appended to every client's arguments by client-entrypoint.",
         f'      STOFFEL_COHORT_TRUST_ARGS: "{" ".join(TRUST_ARGS)}"',
         "    volumes:",
         f"      - {PROGRAMS}:/app/programs:ro",
@@ -166,7 +162,7 @@ def client_service(mode: str, profile_build: bool):
 # one-off                                                                       #
 # --------------------------------------------------------------------------- #
 
-def gen_one_off(n: int, t: int, with_coord: bool) -> str:
+def gen_one_off(n: int, t: int) -> str:
     mode = "one-off"
     node_certs = ",".join(f"/app/ids/pub/nodes/node{i}.crt" for i in range(n))
     party_ips = " ".join(party_ip(mode, i) for i in range(n))
@@ -177,11 +173,6 @@ def gen_one_off(n: int, t: int, with_coord: bool) -> str:
         f"      - {profile_bt}:/app/profile-pid.bt:ro",
         "      - /sys/kernel/debug:/sys/kernel/debug:rw",
     ]
-
-    expected_clients = os.environ.get("STOFFEL_EXPECTED_CLIENTS", "")
-    n_input_clients = len(expected_clients.split(",")) if expected_clients else 0
-    client_input_count = int(os.environ.get("STOFFEL_CLIENT_INPUT_COUNT") or 1)
-    n_inputs = n_input_clients * client_input_count
 
     # Party wrapper: netem, then the party (profiled with bpftrace when available - see
     # profile-pid.bt for why it filters by PID), then pings for get-results' RTT matrix,
@@ -196,8 +187,7 @@ def gen_one_off(n: int, t: int, with_coord: bool) -> str:
         "wait $$APP_PID; EXIT=$$?",
         f"PARTY_IP=({party_ips})",
     ]
-    if with_coord:
-        party_script += ['echo "Pinging coordinator..."', f"ping -c 4 {coord_ip(mode)} || true"]
+    party_script += ['echo "Pinging coordinator..."', f"ping -c 4 {coord_ip(mode)} || true"]
     party_script += [
         f"for i in $$(seq 0 {n - 1}); do",
         '  [ "$$i" = "$$STOFFEL_PARTY_ID" ] && continue',
@@ -229,8 +219,6 @@ def gen_one_off(n: int, t: int, with_coord: bool) -> str:
         "",
         "# Environment shared by all parties.",
         "x-common-env: &common-env",
-        '  STOFFEL_AUTH_TOKEN: "${STOFFEL_AUTH_TOKEN:-1}"',
-        '  STOFFEL_EXECUTION_ID: "${STOFFEL_EXECUTION_ID:-}"',
         f'  STOFFEL_N_PARTIES: "{n}"',
         f'  STOFFEL_THRESHOLD: "{t}"',
         "  STOFFEL_ENTRY: main",
@@ -244,121 +232,109 @@ def gen_one_off(n: int, t: int, with_coord: bool) -> str:
         '  NET_BANDWIDTH: "${NET_BANDWIDTH:-}"',
         '  NET_DELAY: "${NET_DELAY:-}"',
         '  RUN_TS: "${RUN_TS:-unspecified}"',
-        '  STOFFEL_WAIT_FOR_CLIENTS: "${STOFFEL_WAIT_FOR_CLIENTS:-}"',
         '  STOFFEL_CLIENT_INPUT_COUNT: "${STOFFEL_CLIENT_INPUT_COUNT:-}"',
+        '  STOFFEL_CLIENT_INPUT_TOTAL: "${STOFFEL_CLIENT_INPUT_TOTAL:-}"',
         '  STOFFEL_SKIP_HOST_WAIT: "true"',
-        "  # Ordered party roster; one-off parties in current StoffelVM refuse to start",
-        "  # without it (standing nodes use --party-cert-dir instead).",
-        f'  STOFFEL_PARTY_CERTIFICATES: "{node_certs}"',
-        "  # Client certificate allowlist. NOTE: without a coordinator, current stoffel-run",
-        "  # never adds these to a one-off party's TLS allowlist (only standing nodes do), so",
-        "  # direct clients are rejected; see README.",
         '  STOFFEL_EXPECTED_CLIENTS: "${STOFFEL_EXPECTED_CLIENTS:-}"',
+        f'  STOFFEL_COORD_ADDR: "{COORD_ADDR}"',
+        "  STOFFEL_COORD_CERT: /app/ids/pub/coord.crt",
+    ] + trust_env() + [
+        "  # The parties exit once the program has run.",
+        '  STOFFEL_ONE_OFF: "true"',
     ]
-    if with_coord:
-        lines += [
-            f'  STOFFEL_COORD_ADDR: "{COORD_ADDR}"',
-        ] + trust_env() + [
-            "  # The leader tells the --one-off coordinator to shut down after the last round.",
-            '  STOFFEL_ONE_OFF: "true"',
-        ]
     lines += ["", "services:"]
 
-    if with_coord:
-        coord_script = [
-            'if [ -n "${NET_DELAY:-}" ]; then',
-            "  tc qdisc add dev eth0 root netem delay ${NET_DELAY:-}ms \\",
-            '    || echo "WARNING: tc failed — iproute2 may not be installed in the image" >&2',
-            "fi",
-            '/app/run-coord "$$@" &',
-            "APP_PID=$$!",
-            "if command -v bpftrace >/dev/null 2>&1; then",
-            '  mkdir -p "/app/profiles/$$RUN_TS"',
-            '  bpftrace /app/profile-pid.bt $$APP_PID > "/app/profiles/$$RUN_TS/coord.bpftrace.txt" 2>&1 &',
-            "fi",
-            "wait $$APP_PID; EXIT=$$?",
-            f"PARTY_IP=({party_ips})",
-            f"for i in $$(seq 0 {n - 1}); do",
-            '  echo "Pinging party$$i..."',
-            "  ping -c 4 $${PARTY_IP[$$i]} || true",
-            "done",
-            "exit $$EXIT",
-        ]
-        lines += ["  coordinator:"]
-        lines += build_block(COORDINATOR, "Dockerfile.benchmark", {"stoffelvm": STOFFELVM}, True, 4)
-        lines += [
-            "    cap_add: [NET_ADMIN]",
-            "    privileged: true",
-            "    pid: host",
-            "    environment:",
-            '      NET_DELAY: "${NET_DELAY:-}"',
-            '      RUN_TS: "${RUN_TS:-unspecified}"',
-            "    volumes:",
-            f"      - {PROGRAMS}:/app/programs:ro",
-            f"      - {IDS}/pub:/app/ids/pub:ro",
-            f"      - {IDS}/priv/coord.der:/app/ids/priv/coord.der:ro",
-        ] + profiling_mounts + [
-            "    # Same netem delay as the parties, then run-coord (bpftrace-profiled when",
-            "    # available), then pings to every party for get-results. \"run-coord\" is",
-            "    # a $0 placeholder so the args below start at $$1.",
-            '    entrypoint: ["/bin/bash", "-c"]',
-            "    command:",
-            "      - |",
-        ]
-        lines += indent(coord_script, 8)
-        lines += [
-            "      - run-coord",
-            "      - --addr",
-            '      - "0.0.0.0"',
-            "      - --one-off",
-            f'      - "0000000000000000000000000000000000000000000000000000000000000002,${{STOFFEL_EXECUTION_ID:-}}"',
-            "      - --server-cert",
-            "      - /app/ids/pub/coord.crt",
-            "      - --server-key",
-            "      - /app/ids/priv/coord.der",
-            "      - --n",
-            f'      - "{n}"',
-            "      - --t",
-            f'      - "{t}"',
-            "      - --n-inputs",
-            f'      - "{n_inputs}"',
-        ] + command_args(TRUST_ARGS)
-        if expected_clients:
-            lines += ["      - --output-clients", f'      - "{expected_clients}"']
-        lines += [
-            "      - --initial-mpc-nodes",
-            f'      - "{node_certs}"',
-        ] + healthcheck(31415) + [
-            "    networks:",
-            "      stoffel:",
-            f"        ipv4_address: {coord_ip(mode)}",
-            "",
-        ]
+    coord_script = [
+        'if [ -n "${NET_DELAY:-}" ]; then',
+        "  tc qdisc add dev eth0 root netem delay ${NET_DELAY:-}ms \\",
+        '    || echo "WARNING: tc failed — iproute2 may not be installed in the image" >&2',
+        "fi",
+        'if [ -n "$$STOFFEL_CLIENT_IO" ]; then',
+        '  set -- "$$@" --client-io "$$STOFFEL_CLIENT_IO" --client-certs "$$STOFFEL_EXPECTED_CLIENTS"',
+        "fi",
+        '/app/run-coord "$$@" &',
+        "APP_PID=$$!",
+        "if command -v bpftrace >/dev/null 2>&1; then",
+        '  mkdir -p "/app/profiles/$$RUN_TS"',
+        '  bpftrace /app/profile-pid.bt $$APP_PID > "/app/profiles/$$RUN_TS/coord.bpftrace.txt" 2>&1 &',
+        "fi",
+        "wait $$APP_PID; EXIT=$$?",
+        f"PARTY_IP=({party_ips})",
+        f"for i in $$(seq 0 {n - 1}); do",
+        '  echo "Pinging party$$i..."',
+        "  ping -c 4 $${PARTY_IP[$$i]} || true",
+        "done",
+        "exit $$EXIT",
+    ]
+    lines += ["  coordinator:"]
+    lines += build_block(COORDINATOR, "Dockerfile.benchmark", {"stoffelvm": STOFFELVM}, True, 4)
+    lines += [
+        "    cap_add: [NET_ADMIN]",
+        "    privileged: true",
+        "    pid: host",
+        "    environment:",
+        '      NET_DELAY: "${NET_DELAY:-}"',
+        '      STOFFEL_CLIENT_IO: "${STOFFEL_CLIENT_IO:-}"',
+        '      STOFFEL_EXPECTED_CLIENTS: "${STOFFEL_EXPECTED_CLIENTS:-}"',
+        '      RUN_TS: "${RUN_TS:-unspecified}"',
+        "    volumes:",
+        f"      - {PROGRAMS}:/app/programs:ro",
+        f"      - {IDS}/pub:/app/ids/pub:ro",
+        f"      - {IDS}/priv/coord.der:/app/ids/priv/coord.der:ro",
+    ] + profiling_mounts + [
+        "    # Same netem delay as the parties, then run-coord (bpftrace-profiled when",
+        "    # available), then pings to every party for get-results. \"run-coord\" is",
+        "    # a $0 placeholder so the args below start at $$1.",
+        '    entrypoint: ["/bin/bash", "-c"]',
+        "    command:",
+        "      - |",
+    ]
+    lines += indent(coord_script, 8)
+    lines += [
+        "      - run-coord",
+        "      - --addr",
+        '      - "0.0.0.0"',
+        "      - --one-off",
+        "      - --one-off-output-retention-secs",
+        '      - "${STOFFEL_OUTPUT_RETENTION:-30}"',
+        "      - --hash",
+        '      - "${STOFFEL_PROGRAM_HASH:-}"',
+        "      - --server-cert",
+        "      - /app/ids/pub/coord.crt",
+        "      - --server-key",
+        "      - /app/ids/priv/coord.der",
+        "      - --t",
+        f'      - "{t}"',
+        "      - --node-certs",
+        f'      - "{node_certs}"',
+    ] + command_args(TRUST_ARGS) + healthcheck(31415) + [
+        "    networks:",
+        "      stoffel:",
+        f"        ipv4_address: {coord_ip(mode)}",
+        "",
+    ]
 
     lines += client_service(mode, True)
 
     for i in range(n):
         bind_port = 9000 + i
         ip = party_ip(mode, i)
+        peers = ",".join(f"{party_ip(mode, p)}:{9000 + p}" for p in range(n) if p != i)
         lines += [
             f"  party{i}:",
             "    <<: *party",
             "    environment:",
             "      <<: *common-env",
-            f"      STOFFEL_ROLE: {'leader' if i == 0 else 'party'}",
+            "      STOFFEL_ROLE: party",
             f'      STOFFEL_PARTY_ID: "{i}"',
             f'      STOFFEL_BIND_ADDR: "{ip}:{bind_port}"',
             f'      STOFFEL_ADVERTISE_IP: "{ip}"',
+            f'      STOFFEL_PEERS: "{peers}"',
+            f'      STOFFEL_RPC_ADDR: "{ip}:{16180 + i}"',
             f"      STOFFEL_CERT: /app/ids/pub/nodes/node{i}.crt",
             f"      STOFFEL_KEY: /app/ids/priv/nodes/node{i}.der",
             "      STOFFEL_PREPROC_STORE: /var/lib/stoffel-preproc",
         ]
-        if with_coord:
-            # Without a coordinator stoffel-run rejects --rpc-bind: clients then talk to
-            # the parties' QUIC endpoints directly.
-            lines.append(f'      STOFFEL_RPC_ADDR: "{ip}:{16180 + i}"')
-        if i > 0:
-            lines.append(f'      STOFFEL_BOOTSTRAP_ADDR: "{party_ip(mode, 0)}:9000"')
         lines += [
             "    volumes:",
             f"      - {PROGRAMS}:/app/programs:ro",
@@ -366,13 +342,7 @@ def gen_one_off(n: int, t: int, with_coord: bool) -> str:
             f"      - {IDS}/priv/nodes/node{i}.der:/app/ids/priv/nodes/node{i}.der:ro",
             f"      - party{i}-preproc:/var/lib/stoffel-preproc",
         ] + profiling_mounts
-        if i == 0:
-            lines += healthcheck(bind_port)
-        depends = (["coordinator"] if with_coord else []) + (["party0"] if i > 0 else [])
-        if depends:
-            lines += ["    depends_on:"]
-            for svc in depends:
-                lines += [f"      {svc}:", "        condition: service_healthy"]
+        lines += ["    depends_on:", "      coordinator:", "        condition: service_healthy"]
         lines += [
             "    networks:",
             "      stoffel:",
@@ -388,6 +358,14 @@ def gen_one_off(n: int, t: int, with_coord: bool) -> str:
 # standing                                                                      #
 # --------------------------------------------------------------------------- #
 
+def store_volume(i: int, n: int, t: int) -> str:
+    """A party's store only works with the certificate it was created with: the node refuses
+    to start on another's. So each certificate, and each --num-parties/--threshold, gets its own."""
+    with open(os.path.join(IDS, "pub", "nodes", f"node{i}.crt"), "rb") as cert:
+        owner = hashlib.sha256(cert.read() + f"{n}:{t}".encode()).hexdigest()
+    return f"party{i}-store-{owner[:12]}"
+
+
 def gen_standing(n: int, t: int, pool_id: str, burst: int) -> str:
     mode = "standing"
     node_certs = ",".join(f"/app/ids/pub/nodes/node{i}.crt" for i in range(n))
@@ -399,44 +377,32 @@ def gen_standing(n: int, t: int, pool_id: str, burst: int) -> str:
     lines += [
         "  cap_add: [NET_ADMIN]",
         "  restart: unless-stopped",
-        "  # Netem, then exec the standing node directly (entrypoint.sh has no",
-        "  # --standing-node support), so it never exits on its own.",
+        "  # Netem, then the standing node directly: entrypoint.sh only runs one-off parties.",
         '  entrypoint: ["/bin/bash", "-c"]',
         "",
         "services:",
         "  coordinator:",
     ]
-    lines += build_block(COORDINATOR, "Dockerfile.benchmark", {"stoffelvm": STOFFELVM}, False, 4)
+    # Not run-coord, which always registers an execution when it starts: this one waits for
+    # the operator to submit them. Its image has no tc, so NET_DELAY only shapes the parties.
+    lines += build_block(STOFFELVM, "docker/coordinator.Dockerfile", {"coordinator": COORDINATOR}, False, 4)
     lines += [
-        "    cap_add: [NET_ADMIN]",
         "    restart: unless-stopped",
-        "    environment:",
-        '      NET_DELAY: "${NET_DELAY:-}"',
         "    volumes:",
         f"      - {IDS}/pub:/app/ids/pub:ro",
         f"      - {IDS}/priv/coord.der:/app/ids/priv/coord.der:ro",
-        "    # No --one-off: stays up and serves every execution the parties admit.",
-        '    entrypoint: ["/bin/bash", "-c"]',
+        f"      - {state}/operator/operator.crt:/app/operator/operator.crt:ro",
         "    command:",
-        "      - |",
-        '        if [ -n "${NET_DELAY:-}" ]; then',
-        "          tc qdisc add dev eth0 root netem delay ${NET_DELAY:-}ms \\",
-        '            || echo "WARNING: tc failed — iproute2 may not be installed in the image" >&2',
-        "        fi",
-        '        exec /app/run-coord "$$@"',
-        "      - run-coord",
-        "      - --addr",
-        '      - "0.0.0.0"',
         "      - --server-cert",
         "      - /app/ids/pub/coord.crt",
         "      - --server-key",
         "      - /app/ids/priv/coord.der",
-        "      - --n",
-        f'      - "{n}"',
         "      - --t",
         f'      - "{t}"',
-        "      - --initial-mpc-nodes",
+        "      - --node-roster",
         f'      - "{node_certs}"',
+        "      - --operator-certs",
+        "      - /app/operator/operator.crt",
     ] + command_args(TRUST_ARGS) + healthcheck(31415) + [
         "    networks:",
         "      stoffel:",
@@ -444,37 +410,57 @@ def gen_standing(n: int, t: int, pool_id: str, burst: int) -> str:
         "",
     ]
     lines += client_service(mode, False)
+    lines += ["  # Not started by `docker compose up`: ./run and ./cancel submit through it.", "  operator:"]
+    lines += build_block(STOFFELVM, "Dockerfile.benchmark", {"coordinator": COORDINATOR}, False, 4)
+    lines += [
+        '    profiles: ["tools"]',
+        "    volumes:",
+        f"      - {IDS}/pub:/app/ids/pub:ro",
+        f"      - {state}/operator:/app/operator:ro",
+        '    entrypoint: ["/app/stoffel"]',
+        "    command: []",
+        "    networks: [stoffel]",
+        "",
+    ]
 
     for i in range(n):
         bind_port = 9000 + i
         rpc_port = 16180 + i
         ip = party_ip(mode, i)
-        advertise_port = bind_port + 1000 if i == 0 else bind_port
+        peers = ",".join(f"{party_ip(mode, p)}:{9000 + p}" for p in range(n) if p != i)
         run_args = (
-            "--standing-node "
-            "--control-dir /app/standing-control "
+            "run-node --standing-node "
             "--program-dir /app/standing-programs "
             "--client-cert-dir /app/ids/pub/clients "
             "--party-cert-dir /app/standing-party-certs "
             f"--reservoir-burst-capacity {burst} "
+            # For ./run --open. Only the operator can submit such an execution.
+            "--allow-open-admission "
             f"--pool-id {pool_id} "
             f"--off-chain-coord {COORD_ADDR} "
+            "--coord-cert /app/ids/pub/coord.crt "
             f"--rpc-bind 0.0.0.0:{rpc_port} "
             + " ".join(TRUST_ARGS) + " "
-            + ("--leader " if i == 0 else f"--bootstrap {party_ip(mode, 0)}:9000 ")
-            + f"--party-id {i} "
+            f"--peers {peers} "
+            f"--party-id {i} "
             f"--bind 0.0.0.0:{bind_port} "
-            f"--advertise {ip}:{advertise_port} "
+            f"--advertise {ip}:{bind_port} "
+            # Required, but unused here: clients reach a party through --rpc-bind.
+            f"--client-bind 0.0.0.0:{9100 + i} "
             f"--n-parties {n} --threshold {t} "
             f"--cert /app/ids/pub/nodes/node{i}.crt --key /app/ids/priv/nodes/node{i}.der "
-            "--preproc-store /app/standing-preproc "
-            "--local-store /app/standing-local/vm.redb"
+            # One volume: --admitted-store has to be kept exactly as long as --preproc-store.
+            "--preproc-store /app/standing-store/preproc "
+            "--admitted-store /app/standing-store/admitted "
+            "--local-store /app/standing-store/local/vm.redb"
         )
         lines += [f"  party{i}:", "    <<: *party", "    command:", "      - |"]
-        lines += indent(NETEM_SNIPPET + [f"exec /app/stoffel-run {run_args}"], 8)
+        lines += indent(NETEM_SNIPPET + [
+            "mkdir -p /app/standing-store/preproc /app/standing-store/admitted /app/standing-store/local",
+            f"exec /app/stoffel {run_args}",
+        ], 8)
         lines += [
             "    environment:",
-            '      STOFFEL_AUTH_TOKEN: "${STOFFEL_AUTH_TOKEN:-1}"',
             '      NET_LOSS: "${NET_LOSS:-}"',
             '      NET_BANDWIDTH: "${NET_BANDWIDTH:-}"',
             '      NET_DELAY: "${NET_DELAY:-}"',
@@ -483,33 +469,18 @@ def gen_standing(n: int, t: int, pool_id: str, burst: int) -> str:
             f"      - {state}/party-certs:/app/standing-party-certs:ro",
             f"      - {IDS}/pub:/app/ids/pub:ro",
             f"      - {IDS}/priv/nodes/node{i}.der:/app/ids/priv/nodes/node{i}.der:ro",
-            f"      - {state}/control/party{i}:/app/standing-control",
-            f"      - party{i}-preproc:/app/standing-preproc",
-            f"      - party{i}-local:/app/standing-local",
+            f"      - {store_volume(i, n, t)}:/app/standing-store",
         ]
-        if i == 0:
-            lines += healthcheck(bind_port)
-            lines += ["    depends_on:", "      coordinator:", "        condition: service_healthy"]
-        else:
-            lines += [
-                "    depends_on:",
-                "      coordinator:",
-                "        condition: service_healthy",
-                "      party0:",
-                "        condition: service_healthy",
-            ]
+        lines += ["    depends_on:", "      coordinator:", "        condition: service_healthy"]
         lines += ["    networks:", "      stoffel:", f"        ipv4_address: {ip}", ""]
 
-    lines += ["volumes:"]
-    for i in range(n):
-        lines += [f"  party{i}-preproc:", f"  party{i}-local:"]
+    lines += ["volumes:"] + [f"  {store_volume(i, n, t)}:" for i in range(n)]
     return "\n".join(lines) + "\n"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--mode", choices=["one-off", "standing"], required=True)
-    parser.add_argument("--no-coord", action="store_true", help="one-off only: run without a coordinator")
     parser.add_argument("--num-parties", type=int, default=5)
     parser.add_argument("--threshold", type=int, default=1)
     parser.add_argument("--pool-id", help="standing only: nonzero 64-hex physical mesh identity")
@@ -522,9 +493,6 @@ def main():
 
     global IDS, TRUST_ARGS
     if args.cohort_trust == "pinned":
-        if args.no_coord:
-            parser.error("--cohort-trust pinned needs a coordinator: without one, clients talk to "
-                         "the parties over QUIC, which the cohort root does not cover")
         if not os.path.isfile(os.path.join(COHORT_IDS, "pub", "cohort-ca.crt")):
             parser.error(f"--cohort-trust pinned needs {COHORT_IDS}: run ./gen-cohort-ids first")
         IDS = COHORT_IDS
@@ -544,10 +512,8 @@ def main():
     if args.mode == "one-off":
         if args.pool_id:
             parser.error("--pool-id only applies to --mode standing")
-        out = gen_one_off(args.num_parties, args.threshold, with_coord=not args.no_coord)
+        out = gen_one_off(args.num_parties, args.threshold)
     else:
-        if args.no_coord:
-            parser.error("--no-coord only applies to --mode one-off: standing nodes require a coordinator")
         pool = args.pool_id or ""
         if len(pool) != 64 or any(c not in "0123456789abcdef" for c in pool) or set(pool) == {"0"}:
             parser.error("--mode standing needs --pool-id: nonzero, 64 lowercase hex characters")

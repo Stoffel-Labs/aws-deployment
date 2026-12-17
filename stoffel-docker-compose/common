@@ -4,7 +4,7 @@
 # Two independent Compose projects live side by side, one per mode, each
 # with its own generated compose file, network and volumes:
 #   one-off   (stoffel-one-off):  ./run-nodes, ./run-with-clients - a fresh
-#             cluster per run, with or without a coordinator
+#             cluster per run
 #   standing  (stoffel-standing): ./deploy, ./upload-program, ./run, ./cancel -
 #             a long-lived mesh that admits many executions
 # No host ports are published - clients run as containers on the cluster's
@@ -50,9 +50,6 @@ set_cohort_trust() {
     esac
 }
 
-# One-off runs serve exactly one execution, so they all use the same ID.
-ONE_OFF_EXECUTION_ID="0000000000000000000000000000000000000000000000000000000000000001"
-
 compose_one_off() {
     docker compose --project-name "$ONE_OFF_PROJECT" -f "$ONE_OFF_COMPOSE" "$@"
 }
@@ -81,22 +78,101 @@ resolve_program() {
     fi
 }
 
-# program_id: prints the content ID standing nodes derive for
-# $PROGRAM_PATH (set by resolve_program). Uses a host build of stoffel-run
-# if there is one, otherwise one in a "stoffel-tools" image built from the
-# same Dockerfile and build args as the standing parties (so it shares their
-# layer cache and is quick once they're built).
-program_id() {
-    _binary="$REPO/StoffelVM/target/release/stoffel-run"
-    if [ -x "$_binary" ]; then
-        "$_binary" --print-program-id "$PROGRAM_PATH"
+# standing_program_info: prints "<program id> <slots> <backend> <curve>" for
+# $PROGRAM_BASENAME (set by resolve_program), with <slots> as in one_off_slots.
+# Fails for a program that standing nodes cannot run; a node would not even start
+# with one staged. Read with the "stoffel-tools" image, which is built like the
+# parties' and so shares their layers.
+standing_program_info() {
+    docker build -q -t stoffel-tools -f "$REPO/StoffelVM/Dockerfile.benchmark" \
+        --build-context coordinator="$REPO/stoffel-mpc-coordinator" "$REPO/StoffelVM" >/dev/null || return 1
+    _manifest=$(docker run --rm --entrypoint /app/stoffel -v "$REPO/programs:/app/programs:ro" \
+        stoffel-tools run-node --print-program-manifest "/app/programs/$PROGRAM_BASENAME") || return 1
+    printf '%s' "$_manifest" | python3 -c '
+import json, sys
+info = json.load(sys.stdin)
+manifest = info["manifest"]
+def refuse(reason):
+    sys.exit("ERROR: standing nodes cannot run %s: %s" % (sys.argv[1], reason))
+if manifest["preprocessing_demand"]["secret_ops"]:
+    refuse("it compares or divides secret values")
+if manifest["preprocessing_demand"]["dynamic"]:
+    refuse("it has a loop or batch whose size the compiler cannot determine")
+if manifest.get("dynamic_client_inputs"):
+    refuse("it takes any number of clients")
+named = {c["client_slot"]: c for c in manifest["clients"]}
+slots = []
+for slot in range(max(named, default=-1) + 1):
+    if slot not in named:
+        refuse("it does not use client slot %d" % slot)
+    slots.append("%d:%d" % (len(named[slot]["inputs"]), len(named[slot]["outputs"])))
+print(info["program_id"], ",".join(slots) or "-", manifest["mpc_backend"].lower(),
+      manifest["mpc_curve"].lower().replace("_", "-"))
+' "$PROGRAM_BASENAME"
+}
+
+# load_standing_env: the deployed mesh's NUM_PARTIES, THRESHOLD and COHORT_TRUST.
+load_standing_env() {
+    [ -f "$STANDING_STATE/env" ] || { echo "No standing mesh yet - run ./deploy first" >&2; exit 1; }
+    . "$STANDING_STATE/env"
+}
+
+# cohort_trust_args: what every process of a cluster with this COHORT_TRUST runs with.
+cohort_trust_args() {
+    if [ "$COHORT_TRUST" = pinned ]; then
+        echo "--cohort-ca-root /app/ids/pub/cohort-ca.crt"
     else
-        echo "Building stoffel-tools image to compute the program ID..." >&2
-        docker build -q -t stoffel-tools -f "$REPO/StoffelVM/Dockerfile.benchmark" \
-            --build-context coordinator="$REPO/stoffel-mpc-coordinator" "$REPO/StoffelVM" >/dev/null \
-            && docker run --rm --entrypoint /app/stoffel-run -v "$REPO/programs:/app/programs:ro" \
-                stoffel-tools --print-program-id "/app/programs/$PROGRAM_BASENAME"
-    fi | grep -Eo '[0-9a-f]{64}' | tail -n 1
+        echo "--allow-self-signed-cohort"
+    fi
+}
+
+# coord_ctl <submit|abort> [args...]: asks the standing mesh's coordinator to start or
+# stop an execution, as its operator.
+coord_ctl() {
+    _command="$1"; shift
+    compose_standing --profile tools run --rm -T --no-deps operator coord-ctl "$_command" \
+        --coordinator coordinator:31415 --coord-cert /app/ids/pub/coord.crt \
+        --cert /app/operator/operator.crt --key /app/operator/operator.der \
+        $(cohort_trust_args) "$@"
+}
+
+# one_off_slots [<n>]: prints "<program hash> <slots>" for $PROGRAM_BASENAME (set by
+# resolve_program), where <slots> is <inputs>:<outputs>,... per client slot, or "-"
+# for a program without clients. <n> is how many clients a program that takes any
+# number of them gets. Read with the party image's own stoffel, so it needs the
+# generated one-off compose file.
+one_off_slots() {
+    _manifest=$(compose_one_off --profile tools run --rm -T --no-deps --entrypoint /app/stoffel client \
+        run-node --print-program-manifest "/app/programs/$PROGRAM_BASENAME") || return 1
+    printf '%s' "$_manifest" | python3 -c '
+import json, sys
+info = json.load(sys.stdin)
+requested = int(sys.argv[1]) if sys.argv[1] else None
+named = {c["client_slot"]: c for c in info["manifest"]["clients"]}
+templates = info["manifest"].get("dynamic_client_inputs") or []
+fixed = max(named, default=-1) + 1
+if not templates:
+    if requested not in (None, fixed):
+        sys.exit("ERROR: --n-input-clients is %d, but the program has %d client(s)" % (requested, fixed))
+    count = fixed
+elif requested is None:
+    sys.exit("ERROR: the program takes any number of clients: say how many with --n-input-clients")
+elif requested < fixed:
+    sys.exit("ERROR: --n-input-clients is %d, but the program needs at least %d" % (requested, fixed))
+else:
+    count = requested
+slots = []
+for slot in range(count):
+    client = named.get(slot, {"inputs": [], "outputs": []})
+    inputs = client["inputs"]
+    matching = [t for t in templates if t["first_client_slot"] <= slot]
+    if not inputs and matching:
+        inputs = max(matching, key=lambda t: t["first_client_slot"])["inputs"]
+    elif slot not in named:
+        sys.exit("ERROR: the program does not use client slot %d" % slot)
+    slots.append("%d:%d" % (len(inputs), len(client["outputs"])))
+print(info["program_id"], ",".join(slots) or "-")
+' "${1:-}"
 }
 
 # Which cluster ./run-client and ./run-with-clients target by default: the

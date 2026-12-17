@@ -8,8 +8,7 @@
 # of each run stage (Preprocessing, InputMaskReservation, ...), computed
 # from the coordinator's BENCH_ROUND timestamps.
 #
-# Works on the last one-off run (./run-nodes). Without a coordinator
-# (--no-coord) the matrix only has the nodes and there are no round durations.
+# Works on the last one-off run (./run-nodes).
 #
 # Usage: ./get-results [output-csv]
 #   Row/column 0 is the coordinator (if any), the following ones node 0, 1, ...

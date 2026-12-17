@@ -13,6 +13,7 @@ issues infrastructure certificates, this step goes away and the key never leaves
 Output (--out), the layout ../ids uses:
   pub/cohort-ca.crt                         stoffel-ca's root (DER)
   pub/coord.crt, priv/coord.der             DNS "coordinator", serverAuth+clientAuth
+  pub/operator.crt, priv/operator.der       DNS "operator", submits executions to a standing mesh
   pub/nodes/node<i>.crt, priv/nodes/...     DNS "party<i>", serverAuth+clientAuth
   pub/clients/client<i>.crt, priv/...       issued by stoffel-ca, clientAuth
 Certificates are DER, keys P-256 PKCS#8 DER. All CA state, including the seed, is destroyed
@@ -284,10 +285,12 @@ def main() -> int:
             openssl("x509", "-inform", "DER", "-in", root_der, "-out", ca_cert)
             sign_server(scratch, ca_cert, ca_key, "coordinator",
                         out / "pub/coord.crt", out / "priv/coord.der")
+            sign_server(scratch, ca_cert, ca_key, "operator",
+                        out / "pub/operator.crt", out / "priv/operator.der")
             for index in range(args.num_parties):
                 sign_server(scratch, ca_cert, ca_key, f"party{index}",
                             out / f"pub/nodes/node{index}.crt", out / f"priv/nodes/node{index}.der")
-        print(f"signed coordinator and {args.num_parties} party certificates with the issuer seed",
+        print(f"signed coordinator, operator and {args.num_parties} party certificates with the issuer seed",
               flush=True)
         return 0
     finally:

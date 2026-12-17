@@ -1,7 +1,8 @@
 #!/bin/sh
 # (Re)start the standing mesh: a long-lived coordinator and every party as a
-# `stoffel-run --standing-node` container that stays up across many
-# executions. Standing nodes always need a coordinator.
+# `stoffel run-node --standing-node` container that stays up across many
+# executions. Executions are submitted to the coordinator (./run), which tells
+# the parties; it takes them only from the operator identity created here.
 #
 # This is the only script that restarts the standing containers; ./run,
 # ./cancel and ./upload-program never touch them. Re-run it whenever you:
@@ -13,9 +14,8 @@
 # Restarting interrupts every execution in flight.
 #
 # --num-parties/--threshold are fixed for the mesh's lifetime, unlike
-# ./run-nodes' per-run choice. Preprocessing (named volumes), the control
-# journals and staged programs (state/standing/) survive redeploys; only
-# `docker compose ... down -v`, which no script here runs, wipes the volumes.
+# ./run-nodes' per-run choice. Preprocessing (named volumes, see README), the
+# operator identity and staged programs (state/standing/) survive redeploys.
 #
 # Certificate trust comes from STOFFEL_COHORT_TRUST (self-signed, the default,
 # or pinned; see README and ./gen-cohort-ids).
@@ -84,9 +84,29 @@ mkdir -p "$STANDING_STATE/party-certs" "$STANDING_STATE/programs"
 IDX=0
 while [ "$IDX" -le "$LAST_PARTY" ]; do
     cp "$IDS_DIR/pub/nodes/node${IDX}.crt" "$STANDING_STATE/party-certs/cert${IDX}.crt"
-    mkdir -p "$STANDING_STATE/control/party${IDX}/commands" "$STANDING_STATE/control/party${IDX}/events/party${IDX}"
     IDX=$((IDX + 1))
 done
+
+# The identity ./run and ./cancel submit with. A pinned coordinator only accepts
+# one that stoffel-ca's root signed, so that one comes from ./gen-cohort-ids.
+OPERATOR="$STANDING_STATE/operator"
+if [ "$COHORT_TRUST" = pinned ]; then
+    if [ ! -f "$IDS_DIR/pub/operator.crt" ]; then
+        echo "ERROR: $IDS_DIR has no operator identity - run ./gen-cohort-ids --force again" >&2
+        exit 1
+    fi
+    mkdir -p "$OPERATOR"
+    cp "$IDS_DIR/pub/operator.crt" "$IDS_DIR/priv/operator.der" "$OPERATOR/"
+elif [ "$(cat "$OPERATOR/trust" 2>/dev/null)" != self-signed ]; then
+    rm -rf "$OPERATOR"
+    mkdir -p "$OPERATOR"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+        -subj "/CN=operator" -addext "subjectAltName=DNS:operator" \
+        -keyout "$OPERATOR/key.pem" -outform DER -out "$OPERATOR/operator.crt" 2>/dev/null
+    openssl pkcs8 -topk8 -nocrypt -in "$OPERATOR/key.pem" -outform DER -out "$OPERATOR/operator.der"
+    rm "$OPERATOR/key.pem"
+fi
+echo "$COHORT_TRUST" > "$OPERATOR/trust"
 
 # Snapshot the outgoing mesh's logs before --force-recreate replaces it.
 if [ -f "$STANDING_COMPOSE" ] && [ -n "$(compose_standing ps -aq 2>/dev/null)" ]; then
@@ -99,6 +119,9 @@ fi
 "$DIR/gen-docker-compose" --mode standing --num-parties "$NUM_PARTIES" --threshold "$THRESHOLD" \
     --pool-id "$POOL_ID" --reservoir-burst-capacity "$RESERVOIR_BURST_CAPACITY" \
     --cohort-trust "$COHORT_TRUST"
+
+# The executions of the old mesh are gone, and so is their ID for ./run-client.
+rm -f "$STANDING_STATE/env" "$STANDING_STATE/last-run"
 
 # No `down -v`, unlike ./run-nodes: standing state is meant to survive.
 compose_standing up -d --build --force-recreate --remove-orphans
@@ -135,6 +158,9 @@ while [ "$IDX" -le "$LAST_PARTY" ]; do
     echo "  ready"
     IDX=$((IDX + 1))
 done
+
+# The parties read the staged programs at startup, so these are what ./run can start.
+ls "$STANDING_STATE/programs" | sed -n 's/\.stflb$//p' > "$STANDING_STATE/deployed-programs"
 
 cat > "$STANDING_STATE/env" <<EOF
 NUM_PARTIES=$NUM_PARTIES

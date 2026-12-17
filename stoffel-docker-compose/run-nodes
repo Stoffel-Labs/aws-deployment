@@ -1,29 +1,31 @@
 #!/bin/sh
-# Start a fresh one-off cluster: every party (and, unless --no-coord, a
-# --one-off coordinator) runs <program> exactly once and then exits. The
-# previous one-off cluster's containers and preprocessing volumes are torn
-# down first, and docker-compose.yml is regenerated (./gen-docker-compose) to
-# match --num-parties/--threshold/--no-coord. A running standing mesh
-# (./deploy) is a separate Compose project and isn't touched.
+# Start a fresh one-off cluster: a --one-off coordinator and parties that run
+# <program> exactly once and then exit. The previous one-off cluster's
+# containers and preprocessing volumes are torn down first, and
+# docker-compose.yml is regenerated (./gen-docker-compose) to match
+# --num-parties/--threshold. A running standing mesh (./deploy) is a separate
+# Compose project and isn't touched.
 #
-# Usage: ./run-nodes <program> [--no-coord] [--n-input-clients <n>] [--client-input-count <n>]
+# Usage: ./run-nodes <program> [--n-input-clients <n>] [--output-retention <s>]
 #                    [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>]
-#                    [--wait-for-clients <n>] [--loss <pct>] [--bandwidth <mbit>] [--delay <ms>]
-#   e.g. ./run-nodes client_mul --n-input-clients 4 --client-input-count 3 --num-parties 7 --threshold 2
-#        ./run-nodes client_mul --no-coord --n-input-clients 2
+#                    [--loss <pct>] [--bandwidth <mbit>] [--delay <ms>]
+#   e.g. ./run-nodes client_mul --num-parties 7 --threshold 2
 #
 # <program> is a name in ../programs/ (built by ../build-programs), with or
 # without .stflb.
 #
-# --n-input-clients N (default 0) admits client0..client(N-1) from
-# ../ids/pub/clients: the parties' --expected-clients (a certificate
-# allowlist, with or without a coordinator) and the coordinator's
-# --output-clients. Without a coordinator the parties also wait for those N
-# direct clients (--wait-for-clients, HoneyBadger only), unless
-# --wait-for-clients says otherwise.
+# The program says how many clients there are and what each sends and receives:
+# client slot i belongs to client<i> of the identity set (../ids/pub/clients).
+# --n-input-clients is only needed for a program that takes any number of
+# clients.
+#
+# --output-retention is how many seconds the coordinator stays up after the
+# program finished, so that clients can still fetch their outputs (default 30).
+#
+# The coordinator makes up the execution ID; it is saved for ./run-client.
 #
 # Certificate trust comes from STOFFEL_COHORT_TRUST (self-signed, the default,
-# or pinned; see README and ./gen-cohort-ids). Pinned needs a coordinator.
+# or pinned; see README and ./gen-cohort-ids).
 #
 # Then start clients with ./run-client, or do both at once with
 # ./run-with-clients. ./get-results collects timings and pings afterwards.
@@ -32,33 +34,31 @@ set -e
 . "$(dirname "$0")/common"
 
 usage() {
-    echo "Usage: $0 <program> [--no-coord] [--n-input-clients <n>] [--client-input-count <n>] [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>] [--wait-for-clients <n>] [--loss <pct>] [--bandwidth <mbit>] [--delay <ms>]" >&2
+    echo "Usage: $0 <program> [--n-input-clients <n>] [--output-retention <s>] [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>] [--loss <pct>] [--bandwidth <mbit>] [--delay <ms>]" >&2
     exit 1
 }
 
 PROGRAM="${1:?$(usage)}"; shift
 
-WITH_COORD=1
 NET_LOSS=""
 NET_BANDWIDTH=""
 NET_DELAY=""
-N_INPUT_CLIENTS=0
-STOFFEL_CLIENT_INPUT_COUNT=""
+N_INPUT_CLIENTS=""
+STOFFEL_OUTPUT_RETENTION=30
 STOFFEL_MPC_BACKEND="honeybadger"
 STOFFEL_MPC_CURVE="bls12-381"
-STOFFEL_WAIT_FOR_CLIENTS=""
 NUM_PARTIES=5
 THRESHOLD=1
 while [ $# -gt 0 ]; do
     case "$1" in
-        --no-coord)           WITH_COORD=0;                      shift ;;
+        --output-retention)   STOFFEL_OUTPUT_RETENTION="$2";     shift 2 ;;
+        --no-coord)
+            echo "ERROR: every cluster needs a coordinator since coordinator 0.3.0" >&2; exit 1 ;;
         --loss)               NET_LOSS="$2";                     shift 2 ;;
         --bandwidth)          NET_BANDWIDTH="$2";                shift 2 ;;
         --delay)              NET_DELAY="$2";                    shift 2 ;;
         --n-input-clients)    N_INPUT_CLIENTS="$2";              shift 2 ;;
-        --client-input-count) STOFFEL_CLIENT_INPUT_COUNT="$2";   shift 2 ;;
         --curve)              STOFFEL_MPC_CURVE="$2";            shift 2 ;;
-        --wait-for-clients)   STOFFEL_WAIT_FOR_CLIENTS="$2";     shift 2 ;;
         --num-parties)        NUM_PARTIES="$2";                  shift 2 ;;
         --threshold)          THRESHOLD="$2";                    shift 2 ;;
         --backend)
@@ -73,7 +73,7 @@ done
 
 resolve_program "$PROGRAM"
 
-for v in "$THRESHOLD" "$NUM_PARTIES" "$N_INPUT_CLIENTS"; do
+for v in "$THRESHOLD" "$NUM_PARTIES" "${N_INPUT_CLIENTS:-0}" "$STOFFEL_OUTPUT_RETENTION"; do
     case "$v" in ''|*[!0-9]*) echo "Invalid number: $v" >&2; usage ;; esac
 done
 MIN_PARTIES=$((2 * THRESHOLD + 1))
@@ -83,47 +83,18 @@ if [ "$NUM_PARTIES" -lt "$MIN_PARTIES" ]; then
 fi
 
 set_cohort_trust "${STOFFEL_COHORT_TRUST:-self-signed}"
-if [ "$COHORT_TRUST" = pinned ] && [ "$WITH_COORD" = 0 ]; then
-    echo "ERROR: STOFFEL_COHORT_TRUST=pinned needs a coordinator (drop --no-coord)" >&2
-    exit 1
-fi
-
-# Client roster: client0..client(N-1).crt. Passed at `docker compose up` time
-# (and to gen-docker-compose for the coordinator's --n-inputs), never stored.
-STOFFEL_EXPECTED_CLIENTS=""
-i=0
-while [ "$i" -lt "$N_INPUT_CLIENTS" ]; do
-    if [ ! -f "$IDS_DIR/pub/clients/client$i.crt" ]; then
-        echo "ERROR: $IDS_DIR/pub/clients/client$i.crt not found (--n-input-clients $N_INPUT_CLIENTS)" >&2
-        exit 1
-    fi
-    STOFFEL_EXPECTED_CLIENTS="${STOFFEL_EXPECTED_CLIENTS:+$STOFFEL_EXPECTED_CLIENTS,}/app/ids/pub/clients/client$i.crt"
-    i=$((i + 1))
-done
-if [ "$WITH_COORD" = 0 ] && [ -z "$STOFFEL_WAIT_FOR_CLIENTS" ] && [ "$N_INPUT_CLIENTS" -gt 0 ]; then
-    STOFFEL_WAIT_FOR_CLIENTS="$N_INPUT_CLIENTS"
-fi
-if [ "$WITH_COORD" = 0 ] && [ -n "$STOFFEL_WAIT_FOR_CLIENTS" ] && [ "$STOFFEL_MPC_BACKEND" = avss ]; then
-    echo "WARNING: without a coordinator, client inputs (--wait-for-clients) are HoneyBadger-only" >&2
-fi
 
 export STOFFEL_PROGRAM="/app/programs/$PROGRAM_BASENAME"
-export STOFFEL_EXECUTION_ID="$ONE_OFF_EXECUTION_ID"
 export NET_LOSS NET_BANDWIDTH NET_DELAY
 export STOFFEL_MPC_BACKEND STOFFEL_MPC_CURVE
-export STOFFEL_WAIT_FOR_CLIENTS STOFFEL_CLIENT_INPUT_COUNT STOFFEL_EXPECTED_CLIENTS
 
 echo "Starting one-off Stoffel cluster..."
 echo "  program:       ${PROGRAM_BASENAME}"
-if [ "$WITH_COORD" = 1 ]; then echo "  coordinator:   yes"; else echo "  coordinator:   no"; fi
 echo "  parties:       ${NUM_PARTIES}"
 echo "  threshold:     ${THRESHOLD}"
 echo "  backend:       ${STOFFEL_MPC_BACKEND}"
 echo "  curve:         ${STOFFEL_MPC_CURVE}"
-echo "  input clients: ${N_INPUT_CLIENTS}"
 echo "  cert trust:    ${COHORT_TRUST}"
-[ -n "$STOFFEL_CLIENT_INPUT_COUNT" ] && echo "  inputs/client: ${STOFFEL_CLIENT_INPUT_COUNT}"
-[ -n "$STOFFEL_WAIT_FOR_CLIENTS" ]   && echo "  wait for:      ${STOFFEL_WAIT_FOR_CLIENTS} clients"
 [ -n "$NET_LOSS" ]                   && echo "  packet loss:   ${NET_LOSS}%"
 [ -n "$NET_BANDWIDTH" ]              && echo "  bandwidth cap: ${NET_BANDWIDTH} mbit/s"
 [ -n "$NET_DELAY" ]                  && echo "  network delay: ${NET_DELAY} ms"
@@ -147,28 +118,74 @@ if [ -f "$ONE_OFF_COMPOSE" ] && [ -n "$(compose_one_off ps -aq 2>/dev/null)" ]; 
     echo "Cleared previous run's containers and preprocessing store"
 fi
 
-if [ "$WITH_COORD" = 1 ]; then
-    "$DIR/gen-docker-compose" --mode one-off --num-parties "$NUM_PARTIES" --threshold "$THRESHOLD" \
-        --cohort-trust "$COHORT_TRUST"
-else
-    "$DIR/gen-docker-compose" --mode one-off --no-coord --num-parties "$NUM_PARTIES" --threshold "$THRESHOLD"
+"$DIR/gen-docker-compose" --mode one-off --num-parties "$NUM_PARTIES" --threshold "$THRESHOLD" \
+    --cohort-trust "$COHORT_TRUST"
+# Not the state of the previous run any more, whatever happens below.
+rm -f "$ENV_FILE"
+
+compose_one_off --profile tools build
+
+# What the coordinator registers and the parties prepare for, read from the program.
+INFO=$(one_off_slots "$N_INPUT_CLIENTS")
+STOFFEL_PROGRAM_HASH="${INFO%% *}"
+STOFFEL_CLIENT_IO="${INFO#* }"
+[ "$STOFFEL_CLIENT_IO" != "-" ] || STOFFEL_CLIENT_IO=""
+echo "  client slots:  ${STOFFEL_CLIENT_IO:-none} (inputs:outputs)"
+STOFFEL_EXPECTED_CLIENTS=""
+STOFFEL_CLIENT_INPUT_COUNT=""
+STOFFEL_CLIENT_INPUT_TOTAL=""
+if [ -n "$STOFFEL_CLIENT_IO" ]; then
+    STOFFEL_CLIENT_INPUT_COUNT=1
+    STOFFEL_CLIENT_INPUT_TOTAL=0
+    i=0
+    for SLOT_IO in $(echo "$STOFFEL_CLIENT_IO" | tr , ' '); do
+        if [ ! -f "$IDS_DIR/pub/clients/client$i.crt" ]; then
+            echo "ERROR: $IDS_DIR/pub/clients/client$i.crt not found, for client slot $i" >&2
+            exit 1
+        fi
+        STOFFEL_EXPECTED_CLIENTS="${STOFFEL_EXPECTED_CLIENTS:+$STOFFEL_EXPECTED_CLIENTS,}/app/ids/pub/clients/client$i.crt"
+        SLOT_INPUTS="${SLOT_IO%%:*}"
+        [ "$SLOT_INPUTS" -le "$STOFFEL_CLIENT_INPUT_COUNT" ] || STOFFEL_CLIENT_INPUT_COUNT="$SLOT_INPUTS"
+        STOFFEL_CLIENT_INPUT_TOTAL=$((STOFFEL_CLIENT_INPUT_TOTAL + SLOT_INPUTS))
+        i=$((i + 1))
+    done
 fi
+export STOFFEL_OUTPUT_RETENTION STOFFEL_PROGRAM_HASH STOFFEL_CLIENT_IO STOFFEL_EXPECTED_CLIENTS
+export STOFFEL_CLIENT_INPUT_COUNT STOFFEL_CLIENT_INPUT_TOTAL
 
 RUN_TS="$(date -u +%Y-%m-%dT%H-%M-%SZ)"
 export RUN_TS
-cat > "$ENV_FILE" <<EOF
-RUN_TS="$RUN_TS"
-WITH_COORD=$WITH_COORD
-NUM_PARTIES=$NUM_PARTIES
-THRESHOLD=$THRESHOLD
-PROGRAM="$PROGRAM_BASENAME"
-EXECUTION_ID="$STOFFEL_EXECUTION_ID"
-COHORT_TRUST=$COHORT_TRUST
-EOF
-set_current_mode one-off
 
 # bpftrace output, written by each container through a bind mount; turn it
 # into a flame graph with ./make-flamegraph profiles/$RUN_TS/<name>.bpftrace.txt
 mkdir -p "$DIR/profiles/$RUN_TS"
 
-compose_one_off up -d --force-recreate --build
+compose_one_off up -d --force-recreate || {
+    compose_one_off logs --no-log-prefix --tail 20 coordinator >&2
+    exit 1
+}
+
+# The parties only start once the coordinator listens, which is after it made
+# up the execution ID.
+EXECUTION_ID=$(compose_one_off logs --no-log-prefix coordinator 2>&1 \
+    | sed -n 's/^Minted execution \([0-9a-f]\{64\}\) .*/\1/p' | head -n 1)
+if [ -z "$EXECUTION_ID" ]; then
+    echo "ERROR: the coordinator reported no execution ID:" >&2
+    compose_one_off logs --no-log-prefix --tail 20 coordinator >&2
+    exit 1
+fi
+
+cat > "$ENV_FILE" <<EOS
+RUN_TS="$RUN_TS"
+NUM_PARTIES=$NUM_PARTIES
+THRESHOLD=$THRESHOLD
+BACKEND=$STOFFEL_MPC_BACKEND
+CURVE=$STOFFEL_MPC_CURVE
+PROGRAM="$PROGRAM_BASENAME"
+EXECUTION_ID="$EXECUTION_ID"
+CLIENT_IO="$STOFFEL_CLIENT_IO"
+COHORT_TRUST=$COHORT_TRUST
+EOS
+set_current_mode one-off
+echo "Execution $EXECUTION_ID is starting."
+[ -z "$STOFFEL_CLIENT_IO" ] || echo "Run its clients with, e.g.:  ./run-client 0 \"7\""
