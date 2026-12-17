@@ -20,7 +20,17 @@ DEFAULTS = {
     "backend": "honeybadger",
     "curve": "bls12-381",
     "n_clients": "",
+    # "pre-registered": client<i> of ../ids takes client slot i.
+    # "open": whoever joins first takes the slots, with any identity.
+    "admission": "pre-registered",
+    # Open admission only: seconds after the coordinator's start by which every
+    # slot must be taken and every input sent, or the job fails.
+    "join_timeout_s": "1800",
+    "input_timeout_s": "3600",
 }
+
+# A job is stopped after 2 hours anyway (see app.py).
+MAX_TIMEOUT_S = 7200
 
 
 def handler(event, context):
@@ -37,6 +47,18 @@ def handler(event, context):
     for field in DEFAULTS:
         if field in body:
             job[field] = str(body[field])
+
+    if job["admission"] not in ("pre-registered", "open"):
+        return _response(400, {"error": 'admission must be "pre-registered" or "open"'})
+    timeouts = [field for field in ("join_timeout_s", "input_timeout_s") if field in body]
+    if timeouts and job["admission"] != "open":
+        return _response(400, {"error": f"{timeouts[0]} is only for open admission"})
+    for field in timeouts:
+        if not (job[field].isascii() and job[field].isdigit() and 1 <= int(job[field]) <= MAX_TIMEOUT_S):
+            return _response(400, {"error": f"{field} must be 1-{MAX_TIMEOUT_S} seconds"})
+    if int(job["join_timeout_s"]) > int(job["input_timeout_s"]):
+        return _response(400, {"error": "join_timeout_s must not be later than input_timeout_s: "
+                                        "both count from the start of the job"})
 
     job_id = str(uuid.uuid4())
     job["job_id"] = job_id

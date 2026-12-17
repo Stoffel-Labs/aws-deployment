@@ -225,9 +225,17 @@ def pull_lines(*image_uris):
     ]
 
 
-def coord_client_lines():
-    """Shell lines adding the program's client slots, and the certificates of
-    the clients they belong to (client0, client1, ...), to PROGRAM_ARGS."""
+def coord_admission_lines(open_timeouts):
+    """Shell lines adding the program's client slots, and who may take them, to
+    PROGRAM_ARGS. open_timeouts is (join, input) seconds for open admission and
+    None if the slots belong to client0, client1, ..."""
+    if open_timeouts:
+        join_s, input_s = open_timeouts
+        return [
+            '[ "$SLOTS" -gt 0 ] || { echo "the program has no clients to admit" >&2; exit 1; }',
+            'PROGRAM_ARGS="$PROGRAM_ARGS --client-io $CLIENT_IO --admission open '
+            f'--association-deadline-secs {join_s} --input-deadline-secs {input_s}"',
+        ]
     return [
         *fetch_client_certs_lines("$SLOTS"),
         'CERTS=""; i=0',
@@ -237,7 +245,7 @@ def coord_client_lines():
 
 
 def build_coord_script(program_s3_key, program_basename, num_parties, threshold,
-                       n_clients, stream, pings):
+                       n_clients, open_timeouts, stream, pings):
     node_files = [f"pub/nodes/node{i}.crt" for i in range(num_parties)]
     run_coord_args = (
         "--addr 0.0.0.0 --one-off "
@@ -270,7 +278,7 @@ def build_coord_script(program_s3_key, program_basename, num_parties, threshold,
         'CLIENT_IO="${INFO#* }"',
         'PROGRAM_ARGS="--hash ${INFO%% *}"',
         'SLOTS=0; [ "$CLIENT_IO" = "-" ] || SLOTS=$(($(echo "$CLIENT_IO" | tr "," "\n" | wc -l)))',
-        *coord_client_lines(),
+        *coord_admission_lines(open_timeouts),
         f"docker rm -f {CONTAINER_NAME} >/dev/null 2>&1 || true",
         f"docker run -d --name {CONTAINER_NAME} --network host --log-driver awslogs "
         f"--log-opt awslogs-region={REGION} --log-opt awslogs-group={LOG_GROUP_NAME} --log-opt awslogs-stream={stream} "
@@ -308,7 +316,7 @@ def parse_coord_output(output):
 
 
 def build_party_script(
-    party_id, program_s3_key, program_basename, input_counts, backend, curve,
+    party_id, program_s3_key, program_basename, input_counts, open_admission, backend, curve,
     num_parties, threshold, coord_addr, stream, pings,
 ):
     env = {
@@ -342,7 +350,10 @@ def build_party_script(
         # stoffel run-node's --allow-self-signed-cohort.
         "STOFFEL_ALLOW_SELF_SIGNED_COHORT": "true",
     }
-    if input_counts:
+    if open_admission:
+        # The coordinator tells the parties the client slots, and who took them.
+        env["STOFFEL_ALLOW_OPEN_ADMISSION"] = "true"
+    elif input_counts:
         env["STOFFEL_EXPECTED_CLIENTS"] = ",".join(client_cert(i) for i in range(len(input_counts)))
         env["STOFFEL_CLIENT_INPUT_COUNT"] = str(max(max(input_counts), 1))
         env["STOFFEL_CLIENT_INPUT_TOTAL"] = str(sum(input_counts))
@@ -369,7 +380,7 @@ def build_party_script(
             "pub/coord.crt",
             f"pub/nodes/node{party_id}.crt", f"priv/nodes/node{party_id}.der",
         ]),
-        *fetch_client_certs_lines(len(input_counts)),
+        *([] if open_admission else fetch_client_certs_lines(len(input_counts))),
         *pull_lines(PARTY_IMAGE_URI),
         f"docker rm -f {CONTAINER_NAME} >/dev/null 2>&1 || true",
         f"docker run -d --name {CONTAINER_NAME} --network host --log-driver awslogs "
@@ -390,6 +401,9 @@ def handler(event, context):
     curve = job.get("curve", "bls12-381")
     if not re.fullmatch(r"[0-9]*", str(job.get("n_clients") or "")):
         fail(job_id, f"invalid n_clients={job['n_clients']!r}")
+    open_timeouts = None
+    if job.get("admission") == "open":
+        open_timeouts = (int(job["join_timeout_s"]), int(job["input_timeout_s"]))
     min_parties = 2 * threshold + 1
     if num_parties < min_parties or num_parties > DEPLOYED_PARTIES:
         fail(job_id, f"invalid num_parties={num_parties} for threshold={threshold} "
@@ -410,7 +424,7 @@ def handler(event, context):
     print(f"[{job_id}] starting the coordinator...", flush=True)
     try:
         script = build_coord_script(program_s3_key, program_basename, num_parties, threshold,
-                                    job.get("n_clients"), coord_stream,
+                                    job.get("n_clients"), open_timeouts, coord_stream,
                                     ping_snippet("coord", addr_book))
         outputs = wait_all_ssm(
             {"coordinator": (COORD_INSTANCE_ID, send_ssm(COORD_INSTANCE_ID, script))},
@@ -423,7 +437,7 @@ def handler(event, context):
         for i in range(num_parties):
             stream = f"party{i}/{job_id}"
             script = build_party_script(
-                i, program_s3_key, program_basename, input_counts,
+                i, program_s3_key, program_basename, input_counts, open_timeouts is not None,
                 backend, curve,
                 num_parties, threshold, coord_addr, stream, ping_snippet(f"node{i}", addr_book),
             )

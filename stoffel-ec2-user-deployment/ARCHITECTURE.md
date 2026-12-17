@@ -216,6 +216,11 @@ above).
      Lambda parses it. A program that accepts any number of clients needs the
      job's `n_clients`; for any other program `n_clients` is optional and has
      to match. A refusal here ends up in the job's `error`.
+     With `admission: "open"` the coordinator gets no client certificates but
+     two deadlines (`join_timeout_s`, `input_timeout_s`): whoever binds a
+     client slot first has it, and the execution is aborted if a slot or an
+     input is still missing at its deadline. The parties then run with
+     `--allow-open-admission` and learn the clients from the coordinator.
   2. **Parties**, all in parallel. They have to come second: a party connects
      to the coordinator once at startup, without retrying, and learns the
      node roster and the execution from it. All parties are equal - each one

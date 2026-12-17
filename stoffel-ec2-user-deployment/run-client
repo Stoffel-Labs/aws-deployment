@@ -8,22 +8,45 @@
 # The program (for its typed client inputs) and the execution ID come from
 # client-env.sh, which ./run-program writes once a job's nodes are up.
 #
-# Usage: ./run-client <client_id> [inputs [client_slot]]
-#   client_slot: the client slot of the program to take (default: <client_id>). The program
-#                fixes what it sends and receives.
+# Usage: ./run-client <client_id> [inputs [client_slot]] [options]
+#        ./run-client --cert <file> --key <file> [inputs [client_slot]] [options]
+#   <client_id>: use client<client_id> of ../ids; --cert/--key: use any other
+#                certificate (DER) and its key (PKCS#8 DER)
+#   --client-slot: the client slot of the program to take (default: <client_id>). The program
+#                  fixes what it sends and receives. With --cert, it is required.
+#
+#   Who may take part is up to the job: by default client<i> in slot i. In one started with
+#   ./run-program --open anyone may, also with a self-signed certificate nobody has
+#   registered. Each client needs its own: one certificate gets one slot.
+#
 #   Input client:  ./run-client 0 "1 2 3"
 #   Output-only:   ./run-client 0
+#   Open job:      ./run-client --client-slot 2 --cert me.crt --key me.der "1 2 3"
 
 set -e
 
-CLIENT_ID="${1:?Usage: $0 <client_id> [inputs [client_slot]]}"
-shift
+usage() {
+    echo "Usage: $0 <client_id> | --cert <file> --key <file> [inputs [client_slot]] [--client-slot <slot>]" >&2
+    exit 1
+}
+
+CLIENT_ID=""
+CERT=""
+KEY=""
+case "${1:-}" in
+    "") usage ;;
+    --*) ;;
+    *) CLIENT_ID="$1"; shift ;;
+esac
 
 INPUTS=""
 CLIENT_SLOT=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --client-slot) CLIENT_SLOT="$2"; shift 2 ;;
+        --cert) CERT="$2"; shift 2 ;;
+        --key) KEY="$2"; shift 2 ;;
         # A leading minus followed by a digit or dot is a negative input
         # ("-5", "-2.5,3"), not an option.
         -[0-9.]*)
@@ -44,7 +67,22 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-CLIENT_SLOT="${CLIENT_SLOT:-$CLIENT_ID}"
+if [ -n "$CLIENT_ID" ]; then
+    [ -z "$CERT$KEY" ] || { echo "ERROR: pass either a client ID or --cert and --key" >&2; exit 1; }
+    CERT="../ids/pub/clients/client${CLIENT_ID}.crt"
+    KEY="../ids/priv/clients/client${CLIENT_ID}.der"
+    CLIENT_SLOT="${CLIENT_SLOT:-$CLIENT_ID}"
+elif [ -z "$CERT" ] || [ -z "$KEY" ]; then
+    echo "ERROR: name your certificate: a client ID, or --cert and --key" >&2
+    usage
+fi
+if [ -z "$CLIENT_SLOT" ]; then
+    echo "ERROR: say which slot to take: --client-slot <slot>" >&2
+    usage
+fi
+for FILE in "$CERT" "$KEY"; do
+    [ -f "$FILE" ] || { echo "ERROR: $FILE not found" >&2; exit 1; }
+done
 
 if [ ! -f client-env.sh ]; then
     echo "client-env.sh not found — run ./run-nodes first, or submit a job via ./run-program" >&2
@@ -96,8 +134,8 @@ set -- run-node \
     --threshold "$THRESHOLD" \
     --off-chain-coord "${COORD_PUBLIC_IP}:31415" \
     --coord-cert "${IDS_DIR}/pub/coord.crt" \
-    --cert "${IDS_DIR}/pub/clients/client${CLIENT_ID}.crt" \
-    --key "${IDS_DIR}/priv/clients/client${CLIENT_ID}.der" \
+    --cert "$CERT" \
+    --key "$KEY" \
     --mpc-backend "${BACKEND:-honeybadger}" \
     --mpc-curve "${CURVE:-bls12-381}" \
     --client-slot "$CLIENT_SLOT" \

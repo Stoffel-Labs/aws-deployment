@@ -34,6 +34,38 @@ the program. Only a program that loops over `ClientStore.get_number_clients()`
 accepts any number of clients; say how many with `--n-clients <n>`, otherwise
 the job is refused.
 
+### Open admission
+
+By default client slot `i` belongs to `client<i>` of `../ids`. With `--open`
+the slots go to whoever joins first, without registering anyone beforehand:
+
+```sh
+./run-program ../programs/voting.stflb --open
+./run-client --client-slot 0 --cert me.crt --key me.der 1     # each voter, with their own slot and certificate
+```
+
+Any certificate will do, also a self-signed one. To make one:
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
+    -subj /CN=me -keyout me.pem -outform DER -out me.crt
+openssl pkcs8 -topk8 -nocrypt -in me.pem -outform DER -out me.der
+```
+
+`--client-slot` is the client slot of the program to take. The program fixes what
+each slot sends and receives.
+One certificate gets one slot. `./run-client 0 --client-slot 2 1` uses `client0`
+of `../ids`.
+
+The program runs as soon as every slot is taken and every input has arrived.
+The job fails if that takes too long: by default 30 minutes to join and an hour
+to send the inputs, both counted from the start of the job (`--join-timeout`
+and `--input-timeout`, in seconds). Anyone who can reach the coordinator and
+knows the execution ID can take a slot, and one person can take several with
+several certificates.
+
+### Following a job
+
 Job status values: `QUEUED` → `RUNNING` → `SUCCEEDED` | `FAILED`. Three more
 scripts cover what happens after `run-program` exits at `RUNNING`:
 

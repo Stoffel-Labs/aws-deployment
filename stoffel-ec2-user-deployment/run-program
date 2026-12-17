@@ -15,15 +15,19 @@
 #
 # Usage: API_KEY=... ./run-program <program-filename> [--num-parties <n>] [--threshold <t>]
 #                      [--backend avss|honeybadger] [--curve <curve>]
-#                      [--n-clients <n>]
+#                      [--n-clients <n>] [--open [--join-timeout <s>] [--input-timeout <s>]]
 #   --n-clients: how many clients (client0..client<n-1>) take part, for a program that
 #                accepts any number of them. Others declare their clients themselves.
+#   --open: let whoever joins first take part (./run-client --client-slot <slot>), instead of
+#           client0, client1, ... The job fails if not everyone has joined within
+#           --join-timeout (default 1800) or sent their inputs within --input-timeout
+#           (default 3600), both in seconds from the start of the job.
 set -e
 
 DEFAULT_API_URL="https://ucqjuheb5b.execute-api.eu-north-1.amazonaws.com/prod"
 
 usage() {
-    echo "Usage: $0 <program-filename> [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>] [--n-clients <n>]" >&2
+    echo "Usage: $0 <program-filename> [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>] [--n-clients <n>] [--open [--join-timeout <s>] [--input-timeout <s>]]" >&2
     echo "  e.g.: $0 client_mul.stflb --num-parties 5 --threshold 1" >&2
     exit 1
 }
@@ -37,6 +41,9 @@ THRESHOLD="1"
 BACKEND="honeybadger"
 CURVE="bls12-381"
 N_CLIENTS=""
+ADMISSION="pre-registered"
+JOIN_TIMEOUT=""
+INPUT_TIMEOUT=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -45,6 +52,9 @@ while [ $# -gt 0 ]; do
         --backend)     BACKEND="$2"; shift 2 ;;
         --curve)       CURVE="$2"; shift 2 ;;
         --n-clients)   N_CLIENTS="$2"; shift 2 ;;
+        --open)        ADMISSION="open"; shift ;;
+        --join-timeout)  JOIN_TIMEOUT="$2"; shift 2 ;;
+        --input-timeout) INPUT_TIMEOUT="$2"; shift 2 ;;
         *) echo "Unknown option: $1" >&2; usage ;;
     esac
 done
@@ -119,21 +129,29 @@ echo "  threshold:   $THRESHOLD"
 echo "  backend:     $BACKEND"
 echo "  curve:       $CURVE"
 [ -n "$N_CLIENTS" ] && echo "  clients:     $N_CLIENTS"
+echo "  admission:   $ADMISSION"
 
 JOB_PAYLOAD=$(python3 -c "
 import json, sys
-program_key, num_parties, threshold, backend, curve, n_clients = sys.argv[1:7]
+(program_key, num_parties, threshold, backend, curve, n_clients, admission,
+ join_timeout, input_timeout) = sys.argv[1:10]
 payload = {
     'program_key': program_key,
     'num_parties': int(num_parties),
     'threshold': int(threshold),
     'backend': backend,
     'curve': curve,
+    'admission': admission,
 }
 if n_clients:
     payload['n_clients'] = int(n_clients)
+if join_timeout:
+    payload['join_timeout_s'] = int(join_timeout)
+if input_timeout:
+    payload['input_timeout_s'] = int(input_timeout)
 print(json.dumps(payload))
-" "$PROGRAM_KEY" "$NUM_PARTIES" "$THRESHOLD" "$BACKEND" "$CURVE" "$N_CLIENTS")
+" "$PROGRAM_KEY" "$NUM_PARTIES" "$THRESHOLD" "$BACKEND" "$CURVE" "$N_CLIENTS" \
+    "$ADMISSION" "$JOIN_TIMEOUT" "$INPUT_TIMEOUT")
 
 SUBMIT_RESPONSE=$(api_call POST /jobs "$JOB_PAYLOAD")
 JOB_ID=$(printf '%s\n' "$SUBMIT_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin)['job_id'])")
@@ -188,7 +206,11 @@ print('EXECUTION_ID=' + d['execution_id'])
 print(f'PROGRAM={program}')
 print('JOB_ID=' + d['job_id'])
 " "$(cd "$(dirname "$PROGRAM")" && pwd)/$(basename "$PROGRAM")" "$NUM_PARTIES" "$THRESHOLD" "$BACKEND" "$CURVE" > client-env.sh
-    echo "Wrote client-env.sh - run your clients now, e.g. ./run-client 0 \"<inputs>\"."
+    if [ "$ADMISSION" = open ]; then
+        echo "Wrote client-env.sh - run your clients now, e.g. ./run-client --client-slot <slot> --cert <file> --key <file> \"<inputs>\"."
+    else
+        echo "Wrote client-env.sh - run your clients now, e.g. ./run-client 0 \"<inputs>\"."
+    fi
 fi
 echo "Check status with:        ./get-program-status $JOB_ID"
 echo "Wait until it finishes:   ./wait-for-program $JOB_ID"
