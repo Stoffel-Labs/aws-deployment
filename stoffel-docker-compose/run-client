@@ -19,11 +19,12 @@
 # outputs stay available: ./run-nodes --output-retention.
 #
 # The client authenticates with client<client_id> from the cluster's identity
-# set (../ids, or state/cohort-ids for a pinned cluster). --client-slot is the
-# client slot of the program it takes (default: <client_id>): one, e.g. 3, or
-# the lowest free one of a range, e.g. 1-5. The program fixes what each slot
-# sends and receives. Clients are registered for their slots, so a range only
-# has to contain the client's own.
+# set (../ids, or state/cohort-ids for a pinned cluster). The program fixes
+# what each client slot sends and receives. Which slot the client takes:
+#   registered clients (./run-nodes, ./run): the one its certificate is
+#     registered for, so no --client-slot
+#   open execution (./run --open): --client-slot, one, e.g. 3, or the lowest
+#     free one of a range, e.g. 1-5 (default: the lowest free slot)
 #
 # Targets the cluster most recently started or used (./run-nodes, ./deploy or
 # ./run) unless --one-off/--standing says otherwise, and takes its topology
@@ -48,6 +49,7 @@ INPUTS=""
 ARG_PROGRAM=""
 ARG_EXECUTION_ID=""
 CLIENT_SLOT=""
+OPEN=""
 PHASE=""
 BACKEND=""
 CURVE=""
@@ -90,10 +92,13 @@ case "$MODE" in
         . "$STANDING_STATE/env"
         if [ -f "$STANDING_STATE/last-run" ]; then
             . "$STANDING_STATE/last-run"
+            # Another execution's admission is not known here.
+            [ -z "$ARG_EXECUTION_ID" ] || [ "$ARG_EXECUTION_ID" = "$EXECUTION_ID" ] || OPEN=unknown
         elif [ -z "$ARG_PROGRAM" ] || [ -z "$ARG_EXECUTION_ID" ]; then
             echo "No execution yet - start one with ./run" >&2
             exit 1
         fi
+        [ -f "$STANDING_STATE/last-run" ] || OPEN=unknown
         PROGRAM="${ARG_PROGRAM:-$PROGRAM}"
         EXECUTION_ID="${ARG_EXECUTION_ID:-$EXECUTION_ID}"
         PROJECT="$STANDING_PROJECT"; COMPOSE_FILE="$STANDING_COMPOSE"
@@ -126,8 +131,18 @@ set -- \
     --cert "/app/ids/pub/clients/client${CLIENT_ID}.crt" \
     --key "/app/ids/priv/clients/client${CLIENT_ID}.der"
 
-if [ "$PHASE" != --outputs-only ]; then
-    CLIENT_SLOT="${CLIENT_SLOT:-$CLIENT_ID}"
+# Only an open execution's clients bind a slot at the coordinator; a registered
+# client's certificate names its slot, and the parties refuse --client-slot.
+if [ "$PHASE" = --outputs-only ]; then
+    :
+elif [ "$OPEN" = 1 ]; then
+    if [ -z "$CLIENT_SLOT" ]; then
+        SLOTS=$(echo "$CLIENT_IO" | tr , '\n' | grep -c : || true)
+        CLIENT_SLOT="0-$((SLOTS - 1))"
+    fi
+elif [ -n "$CLIENT_SLOT" ] && [ "$OPEN" != unknown ]; then
+    echo "ERROR: execution $EXECUTION_ID registers its clients: client$CLIENT_ID's certificate names its slot; drop the client slot" >&2
+    exit 1
 fi
 [ -n "$CLIENT_SLOT" ] && set -- "$@" --client-slot "$CLIENT_SLOT"
 [ -n "$INPUTS" ] && set -- "$@" --inputs "$INPUTS"

@@ -11,7 +11,8 @@
 #                state/cohort-ids when deployed pinned) takes which client slot.
 #                Default: client<i>.crt takes slot i, for every slot of the program
 #   --open       name no clients: each slot goes to whoever asks for it first, with
-#                any certificate, e.g. ./run-client 7 "1" --client-slot 0-2
+#                any certificate, e.g. ./run-client 7 "1" (the lowest free slot)
+#                or ./run-client 7 "1" --client-slot 2
 #
 # The execution ID and program are saved for ./run-client, ./run-with-clients
 # and ./cancel.
@@ -101,6 +102,7 @@ cat > "$STANDING_STATE/last-run" <<EOS
 PROGRAM="$PROGRAM_BASENAME"
 EXECUTION_ID="$EXECUTION_ID"
 CLIENT_IO="$CLIENT_IO"
+OPEN="$OPEN"
 BACKEND=$BACKEND
 CURVE=$CURVE
 EOS
@@ -109,4 +111,5 @@ set_current_mode standing
 echo ""
 echo "The coordinator accepted execution $EXECUTION_ID."
 [ -z "$CLIENT_IO" ] || echo "Run its clients with, e.g.:  ./run-client 0 \"7\""
+[ -z "$CLIENT_IO" ] || [ -z "$OPEN" ] || echo "  (open: each takes the lowest free slot; --client-slot <n> asks for one)"
 echo "(stop it early with ./cancel)"

@@ -86,7 +86,8 @@ By default `client<i>` of `../ids` takes client slot `i` of the program.
 
 ```sh
 ./run voting --open
-./run-client 7 1 --client-slot 0-2           # any client ID, the lowest free slot
+./run-client 7 1                             # any client ID, the lowest free slot
+./run-client 8 0 --client-slot 2             # or a particular one
 ```
 
 ### Browser examples
@@ -172,9 +173,11 @@ takes several minutes.
 `./run-client <client_id> [inputs [client_slot]] [--client-slot <slot> | <first>-<last>] [--submit-only|--outputs-only] [--program <name>] [--execution-id <id>] [--delay <ms>] [--one-off|--standing]`
 
 Targets the cluster most recently started or used, and takes its topology from
-there. `--client-slot` is the client slot of the program to take (default: the
-client ID): one, or the lowest free one of a range such as `1-5`. The program
-fixes what each slot sends and receives, so an output-only client just leaves out
+there. A registered client takes the client slot its certificate is registered
+for, so it passes no `--client-slot`; the parties refuse one. In an open
+execution (`./run --open`), `--client-slot` is the slot to take: one, or the
+lowest free one of a range such as `1-5` (default: the lowest free slot). The
+program fixes what each slot sends and receives, so an output-only client just leaves out
 the inputs: `./run-client 1`. `--delay` shapes only
 that client's traffic, independent of the cluster's `--delay`.
 
