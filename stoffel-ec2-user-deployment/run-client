@@ -12,11 +12,11 @@
 #        ./run-client --cert <file> --key <file> [inputs [client_slot]] [options]
 #   <client_id>: use client<client_id> of ../ids; --cert/--key: use any other
 #                certificate (DER) and its key (PKCS#8 DER)
-#   --client-slot: the client slot of the program to take (default: <client_id>): one, e.g. 3,
-#                  or the lowest free one of a range, e.g. 1-5. The program fixes what each
-#                  slot sends and receives. All slots of a range have to take the same inputs;
-#                  their outputs may differ. Required with --cert, unless
-#                  --outputs-only is given.
+#   --client-slot: only in a job started with ./run-program --open: the client slot of the
+#                  program to take, one, e.g. 3, or the lowest free one of a range, e.g. 1-5.
+#                  The program fixes what each slot sends and receives. All slots of a range
+#                  have to take the same inputs; their outputs may differ. A registered
+#                  client takes the slot its certificate is registered for and passes none.
 #
 #   --submit-only: leave once the inputs are submitted, instead of waiting for the outputs.
 #                  Submitting waits until all clients have joined.
@@ -85,13 +85,8 @@ if [ -n "$CLIENT_ID" ]; then
     [ -z "$CERT$KEY" ] || { echo "ERROR: pass either a client ID or --cert and --key" >&2; exit 1; }
     CERT="../ids/pub/clients/client${CLIENT_ID}.crt"
     KEY="../ids/priv/clients/client${CLIENT_ID}.der"
-    [ "$PHASE" = --outputs-only ] || CLIENT_SLOT="${CLIENT_SLOT:-$CLIENT_ID}"
 elif [ -z "$CERT" ] || [ -z "$KEY" ]; then
     echo "ERROR: name your certificate: a client ID, or --cert and --key" >&2
-    usage
-fi
-if [ -z "$CLIENT_SLOT" ] && [ "$PHASE" != --outputs-only ]; then
-    echo "ERROR: say which slot to take: --client-slot <slot>, or --client-slot <first>-<last>" >&2
     usage
 fi
 for FILE in "$CERT" "$KEY"; do

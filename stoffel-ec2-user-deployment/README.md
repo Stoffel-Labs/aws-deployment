@@ -53,7 +53,8 @@ openssl pkcs8 -topk8 -nocrypt -in me.pem -outform DER -out me.der
 ```
 
 `--client-slot` names one slot, such as `3`, or a range, such as `0-2`, of which the
-client gets the lowest free one. The program fixes what each slot sends and
+client gets the lowest free one. Only open jobs take it: in any other job a client
+takes the slot its certificate is registered for, and passing `--client-slot` fails. The program fixes what each slot sends and
 receives, so it should number clients with the same role consecutively: all slots
 of a range have to take the same inputs, or all be output-only. Their outputs may
 differ.
