@@ -12,7 +12,9 @@
 # Requires the StoffelVM binary to be built: cargo build --release in ../StoffelVM/
 #
 # Usage: ./run-client <client_id> [inputs [client_slot]] --program <name-or-path> [--execution-id <id>]
-#   client_slot: the program's client slot this client takes (default: <client_id>)
+#   client_slot: only for an execution started with ./run --open: the program's client
+#                slot to take, one, e.g. 3, or the lowest free one of a range, e.g. 0-2.
+#                A registered client takes the slot its certificate is registered for.
 #   Input client:  ./run-client 0 1 --program voting
 #   Output-only:   ./run-client 0 --program <name>
 
@@ -40,8 +42,6 @@ while [ $# -gt 0 ]; do
             shift ;;
     esac
 done
-
-CLIENT_SLOT="${CLIENT_SLOT:-$CLIENT_ID}"
 
 if [ -z "$PROGRAM_OVERRIDE" ]; then
     echo "ERROR: --program <name-or-path> is required (the local .stflb matching what's staged/running)" >&2
@@ -109,10 +109,10 @@ set -- run-node \
     --coord-cert "${IDS_DIR}/pub/coord.crt" \
     --allow-self-signed-cohort \
     --execution-id "$EXECUTION_ID" \
-    --client-slot "$CLIENT_SLOT" \
     --cert "${IDS_DIR}/pub/clients/client${CLIENT_ID}.crt" \
     --key "${IDS_DIR}/priv/clients/client${CLIENT_ID}.der"
 
+[ -z "$CLIENT_SLOT" ] || set -- "$@" --client-slot "$CLIENT_SLOT"
 if [ -n "$INPUTS" ]; then
     set -- "$@" --inputs "$INPUTS"
 fi

@@ -9,15 +9,15 @@
 # site's public config.json (the same fixed Elastic IPs ./run-program reads - no API key or
 # AWS credentials needed).
 #
-# The client takes the program's client slot with its seat's number, submits the vote, then
-# waits for the tally and prints it. It only
+# The voter's certificate is registered for its seat, so the client takes that seat, submits
+# the vote, then waits for the tally and prints it. It only
 # returns once all three voters have voted.
 #
 # Requires ../StoffelVM/target/release/stoffel (cargo build --release in ../StoffelVM/)
 # and ../programs/voting.stflb matching what's staged (./build-programs).
 #
 # Open elections (web/voting-open/start.html) name no voters: with --any-seat, this voter
-# takes whichever seat is free (or --seat, if that one is), first come, first served, like the browser
+# takes whichever seat is free (or --seat <n>, if that one is), first come, first served, like the browser
 # voters. Any certificate will do, also a self-signed one nobody has registered, but each voter
 # needs their own: one certificate gets one seat.
 #
@@ -27,8 +27,8 @@
 #             (default: client0, but none with --any-seat); in an election with
 #             registered voters, must be the one the operator page admitted
 #   --cert, --key  any other identity: a DER certificate and its PKCS#8 DER key
-#   --seat    the voter's seat (default: 2, the native seat on the operator page)
-#   --any-seat  take any free seat
+#   --seat    open elections only: take this seat
+#   --any-seat  open elections only: take any free seat
 set -e
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -61,9 +61,9 @@ while [ $# -gt 0 ]; do
 done
 if [ "$ANY_SEAT" = 1 ]; then
     [ -z "$SEAT" ] || { echo "ERROR: pass either --seat or --any-seat" >&2; exit 1; }
-else
+elif [ -z "$SEAT" ]; then
+    # A registered voter: the certificate names the seat.
     [ -n "$CERT$KEY" ] || CLIENT="${CLIENT:-client0}"
-    SEAT="${SEAT:-2}"
 fi
 if [ -n "$CLIENT" ]; then
     if [ -n "$CERT$KEY" ]; then
@@ -85,7 +85,7 @@ case "$VOTE" in
     0|1) ;;
     *) echo "ERROR: the vote must be 1 (yes) or 0 (no)" >&2; exit 1 ;;
 esac
-if [ "$ANY_SEAT" = 0 ]; then
+if [ -n "$SEAT" ]; then
     case "$SEAT" in
         ''|*[!0-9]*) echo "ERROR: --seat must be a number" >&2; exit 1 ;;
     esac
@@ -128,16 +128,21 @@ N_PARTIES=$(echo "$ENDPOINTS" | sed -n 2p)
 SERVERS=$(echo "$ENDPOINTS" | sed -n 3p)
 THRESHOLD="${THRESHOLD:-1}"
 
-# The voter takes one particular seat or leaves the choice to the coordinator.
+# In an open election the voter takes one particular seat or leaves the choice to the
+# coordinator; a registered voter's certificate names its seat.
 WHO="${CLIENT:-$CERT}"
 LOG_NAME="native-$(basename "$WHO" .crt)"
+set -- --cert "$CERT" --key "$KEY"
 if [ "$ANY_SEAT" = 1 ]; then
     # voting.stflb has three seats, 0 to 2.
-    set -- --cert "$CERT" --key "$KEY" --client-slot 0-2
+    set -- "$@" --client-slot 0-2
+    WHO="$WHO (any free seat)"
+elif [ -n "$SEAT" ]; then
+    set -- "$@" --client-slot "$SEAT"
+    WHO="$WHO (seat $SEAT)"
 else
-    set -- --cert "$CERT" --key "$KEY" --client-slot "$SEAT"
+    WHO="$WHO (its registered seat)"
 fi
-WHO="$WHO (seat ${SEAT:-any free})"
 
 LOG_DIR="$DIR/client-logs/$EXECUTION_ID"
 LOG="$LOG_DIR/$LOG_NAME.log"

@@ -204,7 +204,7 @@ function voteLinkFor(executionId, endpoints) {
 }
 
 function nativeCommandFor(executionId, clientName) {
-  return `./vote-native ${executionId} <1|0> --client ${clientName} --seat ${NATIVE_SEAT}`;
+  return `./vote-native ${executionId} <1|0> --client ${clientName}`;
 }
 
 async function startElection(apiUrl, apiKey) {

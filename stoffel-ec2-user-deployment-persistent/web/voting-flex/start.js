@@ -272,7 +272,7 @@ function voteLinkFor(executionId, endpoints) {
 function nativeCommandsFor(executionId, nativeSeats) {
   return nativeSeats
     .map(({ seat, identity }) =>
-      `./vote-native ${executionId} <1|0> --client ${identity} --seat ${seat}   # voter ${seat + 1}`,
+      `./vote-native ${executionId} <1|0> --client ${identity}   # voter ${seat + 1}`,
     )
     .join("\n");
 }
@@ -414,7 +414,7 @@ form.addEventListener("submit", async (event) => {
   const apiUrl = apiUrlInput.value.trim();
   const apiKey = apiKeyInput.value.trim();
   // Seat s is manifest slot s, and the parties number input clients in roster order, so seat s
-  // also submits input index s - the --seat ./vote-native passes as its input index.
+  // also submits input index s; a native voter's certificate is registered for its seat.
   const roster = seats.map((seatControls) => ({
     seat: seatControls.seat,
     kind: seatControls.kind.value,

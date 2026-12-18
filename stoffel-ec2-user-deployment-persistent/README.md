@@ -193,7 +193,7 @@ other voters" count includes the native ballot.
 The operator page shows the native voter's command once the election runs:
 
 ```sh
-./vote-native <execution-id> 1 --client client0 --seat 2   # 1 = yes, 0 = no
+./vote-native <execution-id> 1 --client client0   # 1 = yes, 0 = no
 ```
 
 `vote-native` reads the mesh's addresses from the site's `config.json`, so it needs
@@ -212,10 +212,10 @@ client could.
 the operator picks a browser voter (a registered passkey) or a native voter (an
 identity from `ids/`), so an election can have three, two, one or no browser voters.
 Browser voters all get the same link; each native voter gets its own command with its
-seat, e.g.:
+identity, whose certificate the election registered for its seat, e.g.:
 
 ```sh
-./vote-native <execution-id> 1 --client client1 --seat 1
+./vote-native <execution-id> 1 --client client1
 ```
 
 Loading registered voters is only needed when at least one seat is a browser seat;
