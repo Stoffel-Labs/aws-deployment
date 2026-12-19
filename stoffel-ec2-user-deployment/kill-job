@@ -1,0 +1,118 @@
+#!/bin/sh
+# Kill one job, queued or running, and leave every other job alone (unlike
+# ./drain-and-stop, which stops them all).
+#
+# - Marks the job CANCELLED first, so a queued job that is just getting the lock
+#   no longer starts (StartJob only starts a QUEUED job).
+# - Stops the job's Step Functions run, if it still has one.
+# - If the job holds the job lock: removes the containers on every node
+#   instance and releases the lock, so the next queued job can start.
+#
+# Also clears a job whose run ended without releasing the lock, e.g. one that
+# hit the state machine's timeout: such a job stays RUNNING and holds the lock,
+# blocking every job behind it, until it is killed.
+#
+# Usage: ./kill-job <job_id>
+set -e
+
+[ $# -eq 1 ] || { echo "Usage: $0 <job_id>" >&2; exit 1; }
+JOB_ID="$1"
+
+STACK="StoffelEc2UserDeploymentStack"
+CONTAINER_NAME="stoffel-run"
+
+get_output() {
+    aws cloudformation describe-stacks --stack-name "$STACK" \
+        --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" \
+        --output text
+}
+
+STATE_MACHINE_ARN=$(get_output StateMachineArn)
+JOBS_TABLE=$(get_output JobsTableName)
+DEPLOYED_PARTIES=$(get_output DeployedParties)
+COORD_INSTANCE=$(get_output CoordInstanceId)
+LOCK_TABLE=$(aws cloudformation describe-stack-resources --stack-name "$STACK" \
+    --query "StackResources[?ResourceType=='AWS::DynamoDB::Table' && contains(LogicalResourceId, 'LockTable')].PhysicalResourceId" \
+    --output text)
+KEY="{\"job_id\": {\"S\": \"$JOB_ID\"}}"
+
+STATUS=$(aws dynamodb get-item --table-name "$JOBS_TABLE" --key "$KEY" \
+    --query 'Item.status.S' --output text)
+case "$STATUS" in
+    QUEUED|RUNNING) ;;
+    None) echo "ERROR: no job $JOB_ID" >&2; exit 1 ;;
+    *) echo "Job $JOB_ID is already $STATUS; nothing to kill."; exit 0 ;;
+esac
+
+NOW=$(python3 -c "import datetime; print(datetime.datetime.now(datetime.timezone.utc).isoformat())")
+if ! aws dynamodb update-item --table-name "$JOBS_TABLE" --key "$KEY" \
+        --update-expression "SET #s = :cancelled, finished_at = :now, updated_at = :now, #e = :error" \
+        --condition-expression "#s IN (:queued, :running)" \
+        --expression-attribute-names '{"#s": "status", "#e": "error"}' \
+        --expression-attribute-values "{\":cancelled\": {\"S\": \"CANCELLED\"}, \":queued\": {\"S\": \"QUEUED\"}, \":running\": {\"S\": \"RUNNING\"}, \":now\": {\"S\": \"$NOW\"}, \":error\": {\"S\": \"killed by the operator with kill-job\"}}" \
+        >/dev/null 2>&1; then
+    echo "Job $JOB_ID finished meanwhile; nothing to kill."
+    exit 0
+fi
+echo "Job $JOB_ID: $STATUS -> CANCELLED"
+
+# The run's input carries the job; the run's name does not.
+for EXEC_ARN in $(aws stepfunctions list-executions --state-machine-arn "$STATE_MACHINE_ARN" \
+        --status-filter RUNNING --query 'executions[*].executionArn' --output text); do
+    if aws stepfunctions describe-execution --execution-arn "$EXEC_ARN" --query input --output text |
+            grep -q "\"job_id\": *\"$JOB_ID\""; then
+        aws stepfunctions stop-execution --execution-arn "$EXEC_ARN" \
+            --cause "kill-job $JOB_ID" >/dev/null
+        echo "Stopped its run $EXEC_ARN"
+    fi
+done
+
+HOLDER=$(aws dynamodb get-item --table-name "$LOCK_TABLE" --key '{"lock_id": {"S": "jobs"}}' \
+    --query 'Item.job_id.S' --output text)
+HELD=$(aws dynamodb get-item --table-name "$LOCK_TABLE" --key '{"lock_id": {"S": "jobs"}}' \
+    --query 'Item.lock_id.S' --output text)
+# A lock written before the lock recorded its holder names none: then it belongs
+# to the job that was RUNNING, as only the running job holds the lock.
+if [ "$HOLDER" = "$JOB_ID" ] || { [ "$HELD" = jobs ] && [ "$HOLDER" = None ] && [ "$STATUS" = RUNNING ]; }; then
+    echo "Removing the job's containers..."
+    remove_container() {
+        PARAMS_FILE=$(mktemp)
+        python3 -c "
+import json, sys
+instance, container = sys.argv[1:3]
+print(json.dumps({
+    'DocumentName': 'AWS-RunShellScript',
+    'InstanceIds': [instance],
+    'Parameters': {'commands': [f'docker rm -f {container} >/dev/null 2>&1 || true']},
+}))
+" "$2" "$CONTAINER_NAME" > "$PARAMS_FILE"
+        if aws ssm send-command --cli-input-json "file://$PARAMS_FILE" >/dev/null 2>&1; then
+            echo "  $1 ($2): stop command sent"
+        else
+            echo "  $1 ($2): could not send SSM command (instance may not be registered)"
+        fi
+        rm -f "$PARAMS_FILE"
+    }
+    remove_container coordinator "$COORD_INSTANCE"
+    IDX=0
+    while [ "$IDX" -lt "$DEPLOYED_PARTIES" ]; do
+        remove_container "party$IDX" "$(get_output "Party${IDX}InstanceId")"
+        IDX=$((IDX + 1))
+    done
+
+    if [ "$HOLDER" = None ]; then
+        CONDITION="attribute_not_exists(job_id)"
+        VALUES=""
+    else
+        CONDITION="job_id = :job"
+        VALUES="{\":job\": {\"S\": \"$JOB_ID\"}}"
+    fi
+    if aws dynamodb delete-item --table-name "$LOCK_TABLE" --key '{"lock_id": {"S": "jobs"}}' \
+            --condition-expression "$CONDITION" ${VALUES:+--expression-attribute-values "$VALUES"} \
+            >/dev/null 2>&1; then
+        echo "Released the job lock."
+    else
+        echo "The lock changed hands meanwhile; left it alone."
+    fi
+fi
+echo "Done."

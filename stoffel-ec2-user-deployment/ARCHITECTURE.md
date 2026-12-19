@@ -196,6 +196,8 @@ Fargate deployment, on the same kind of `LockTable` (single item,
 `lock_id = "jobs"`, `condition_expression="attribute_not_exists(lock_id)"`).
 This is what actually enforces "only one job's coordinator+parties run at a
 time" - not the SQS FIFO group, and not the Pipe.
+The lock item also records the holding job's `job_id`, so `./kill-job` releases
+the lock only for the job it kills.
 
 ### 5. Execute: StartJob → poll loop → FinishJob
 
@@ -334,7 +336,7 @@ Meanwhile, once RUNNING: user's own run-client ──(direct TCP)──► coord
 | Full stack definition (compute + user-facing layers) | `app.py` |
 | Job orchestration (start/poll/finish) | `lambdas/start_job.py`, `lambdas/check_job_status.py`, `lambdas/finish_job.py` |
 | API Lambdas | `lambdas/presign.py`, `lambdas/submit_job.py`, `lambdas/get_status.py`, `lambdas/get_logs.py` |
-| Operator/user CLI scripts | `run-program`, `get-program-status`, `wait-for-program`, `get-logs`, `get-results`, `get-api-key`, `drain-and-stop`, `run-nodes`, `run-client`, `run-exp`, `ping-matrix`, `node-status`, `stop-nodes`, `start-nodes` |
+| Operator/user CLI scripts | `run-program`, `get-program-status`, `wait-for-program`, `get-logs`, `get-results`, `get-api-key`, `kill-job`, `drain-and-stop`, `run-nodes`, `run-client`, `run-exp`, `ping-matrix`, `node-status`, `stop-nodes`, `start-nodes` |
 | Compute-layer design this stack draws from | `../stoffel-ec2-cross-region-deployment` |
 | User-facing layer design this stack draws from | `../stoffel-fargate-user-deployment` |
 | MPC engine image source | `../StoffelVM` |

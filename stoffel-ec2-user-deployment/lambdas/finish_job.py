@@ -73,12 +73,21 @@ def handler(event, context):
         expr_values[":error"] = describe_error(error)
         set_parts.append("#error = :error")
 
-    jobs_table.update_item(
-        Key={"job_id": job_id},
-        UpdateExpression="SET " + ", ".join(set_parts),
-        ExpressionAttributeNames=expr_names,
-        ExpressionAttributeValues=expr_values,
-    )
+    # A job cancelled with ./kill-job stays CANCELLED.
+    expr_values[":cancelled"] = "CANCELLED"
+    try:
+        jobs_table.update_item(
+            Key={"job_id": job_id},
+            UpdateExpression="SET " + ", ".join(set_parts),
+            ConditionExpression="#status <> :cancelled",
+            ExpressionAttributeNames=expr_names,
+            ExpressionAttributeValues=expr_values,
+        )
+    except dynamodb.meta.client.exceptions.ConditionalCheckFailedException:
+        print(f"[{job_id}] was cancelled; leaving it CANCELLED", flush=True)
+        if hold_s:
+            stop_coordinator()
+        return {"status": "CANCELLED", "hold_s": 0}
 
     print(f"[{job_id}] finished: {status}", flush=True)
     return {"status": status, "hold_s": hold_s}

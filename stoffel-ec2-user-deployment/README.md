@@ -132,6 +132,20 @@ export API_KEY=<api-key-value>
 Each job's coordinator registers the uploaded program itself and mints the
 execution ID, so this deployment needs no coordinator operator key.
 
+### Killing a job
+
+```sh
+./kill-job <job_id>
+```
+
+Cancels one job, queued or running, and leaves every other job alone. A
+running job's containers are removed, and the job lock is released so the
+next queued job starts. Use it on a job that is stuck in `RUNNING`, for
+example one whose run hit the state machine's 3-hour timeout: such a run ends
+without releasing the lock, so every job behind it stays `QUEUED` until the
+stuck job is killed. `./drain-and-stop` instead stops every job and empties
+the queue.
+
 ### Certificate trust
 
 The coordinator, the parties and `run-client` are addressed by IP address and

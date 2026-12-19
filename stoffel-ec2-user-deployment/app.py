@@ -528,7 +528,13 @@ class StoffelEc2UserDeploymentStack(Stack):
         acquire_lock = sfn_tasks.DynamoPutItem(
             self, "AcquireLock",
             table=lock_table,
-            item={"lock_id": lock_key},
+            # The holder's job ID lets ./kill-job release the lock only for the job it kills.
+            item={
+                "lock_id": lock_key,
+                "job_id": sfn_tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.string_at("$.job.job_id")
+                ),
+            },
             condition_expression="attribute_not_exists(lock_id)",
             result_path=sfn.JsonPath.DISCARD,
         )

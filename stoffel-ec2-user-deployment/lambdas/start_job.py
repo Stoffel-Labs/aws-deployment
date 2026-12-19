@@ -410,7 +410,19 @@ def handler(event, context):
         fail(job_id, f"invalid num_parties={num_parties} for threshold={threshold} "
                       f"(need {min_parties}-{DEPLOYED_PARTIES})")
 
-    update_job(job_id, status="RUNNING", started_at=now_iso())
+    # Only a queued job starts: ./kill-job may have cancelled it while it waited for the lock.
+    # Failing here sends the run down the failure path, which releases the lock.
+    now = now_iso()
+    try:
+        jobs_table.update_item(
+            Key={"job_id": job_id},
+            UpdateExpression="SET #status = :running, started_at = :now, updated_at = :now",
+            ConditionExpression="#status = :queued",
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues={":running": "RUNNING", ":queued": "QUEUED", ":now": now},
+        )
+    except dynamodb.meta.client.exceptions.ConditionalCheckFailedException:
+        raise RuntimeError(f"job {job_id} is no longer queued; it was cancelled") from None
 
     program_basename = os.path.basename(program_s3_key)
     coord_addr = f"{COORD_PRIVATE_IP}:31415"
