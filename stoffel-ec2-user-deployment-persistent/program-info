@@ -27,7 +27,7 @@ printf '%s' "$INFO" | python3 -c "
 import json, sys
 info = json.load(sys.stdin)
 manifest = info['manifest']
-if manifest['preprocessing_demand']['secret_ops']:
+if manifest['preprocessing_demand'].get('secret_ops'):
     sys.exit('ERROR: ' + sys.argv[1] + ' compares or divides secret values, which standing nodes '
              'do not support yet - they would not start with it staged')
 if manifest['preprocessing_demand']['dynamic']:

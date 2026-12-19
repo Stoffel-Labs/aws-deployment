@@ -94,7 +94,7 @@ info = json.load(sys.stdin)
 manifest = info["manifest"]
 def refuse(reason):
     sys.exit("ERROR: standing nodes cannot run %s: %s" % (sys.argv[1], reason))
-if manifest["preprocessing_demand"]["secret_ops"]:
+if manifest["preprocessing_demand"].get("secret_ops"):
     refuse("it compares or divides secret values")
 if manifest["preprocessing_demand"]["dynamic"]:
     refuse("it has a loop or batch whose size the compiler cannot determine")
