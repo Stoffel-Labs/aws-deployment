@@ -366,6 +366,14 @@ def store_volume(i: int, n: int, t: int) -> str:
     return f"party{i}-store-{owner[:12]}"
 
 
+def catalog_volume() -> str:
+    """The coordinator's durable storage catalog, kept per coordinator certificate as the
+    parties' stores are kept per node certificate."""
+    with open(os.path.join(IDS, "pub", "coord.crt"), "rb") as cert:
+        owner = hashlib.sha256(cert.read()).hexdigest()
+    return f"coordinator-catalog-{owner[:12]}"
+
+
 def gen_standing(n: int, t: int, pool_id: str, burst: int, browser: bool) -> str:
     mode = "standing"
     node_certs = ",".join(f"/app/ids/pub/nodes/node{i}.crt" for i in range(n))
@@ -392,7 +400,10 @@ def gen_standing(n: int, t: int, pool_id: str, burst: int, browser: bool) -> str
         f"      - {IDS}/pub:/app/ids/pub:ro",
         f"      - {IDS}/priv/coord.der:/app/ids/priv/coord.der:ro",
         f"      - {state}/operator/operator.crt:/app/operator/operator.crt:ro",
+        f"      - {catalog_volume()}:/app/catalog",
         "    command:",
+        "      - --storage-catalog",
+        "      - /app/catalog/storage.redb",
         "      - --server-cert",
         "      - /app/ids/pub/coord.crt",
         "      - --server-key",
@@ -500,7 +511,7 @@ def gen_standing(n: int, t: int, pool_id: str, burst: int, browser: bool) -> str
         lines += ["    depends_on:", "      coordinator:", "        condition: service_healthy"]
         lines += ["    networks:", "      stoffel:", f"        ipv4_address: {ip}", ""]
 
-    lines += ["volumes:"] + [f"  {store_volume(i, n, t)}:" for i in range(n)]
+    lines += ["volumes:", f"  {catalog_volume()}:"] + [f"  {store_volume(i, n, t)}:" for i in range(n)]
     return "\n".join(lines) + "\n"
 
 
