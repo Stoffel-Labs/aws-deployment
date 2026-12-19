@@ -136,7 +136,6 @@ set -- \
     --n-parties "$NUM_PARTIES" \
     --threshold "$THRESHOLD" \
     --execution-id "$EXECUTION_ID" \
-    --coord-cert /app/ids/pub/coord.crt \
     --mpc-backend "${BACKEND:-honeybadger}" \
     --mpc-curve "${CURVE:-bls12-381}" \
     --cert "/app/ids/pub/clients/client${CLIENT_ID}.crt" \
@@ -146,9 +145,10 @@ set -- \
 # except to fetch its outputs.
 if [ "$DIRECT" = 1 ] && [ "$PHASE" != --outputs-only ]; then
     set -- "$@" --client-transport-servers "$LISTENERS"
-    [ "$OPEN" = 1 ] && set -- "$@" --off-chain-coord coordinator:31415
+    [ "$OPEN" = 1 ] && set -- "$@" --off-chain-coord coordinator:31415 \
+        --coord-cert /app/ids/pub/coord.crt
 else
-    set -- "$@" --off-chain-coord coordinator:31415
+    set -- "$@" --off-chain-coord coordinator:31415 --coord-cert /app/ids/pub/coord.crt
 fi
 
 # Only an open execution's clients bind a slot at the coordinator; a registered
