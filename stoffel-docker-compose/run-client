@@ -25,6 +25,11 @@
 #     registered for, so no --client-slot
 #   open execution (./run --open): --client-slot, one, e.g. 3, or the lowest
 #     free one of a range, e.g. 1-5 (default: the lowest free slot)
+# --optional joins the execution's optional pool (./run --optional-clients)
+# instead of taking a required slot; in an open execution, --client-slot then
+# names optional slots. An execution with --direct-inputs takes the inputs at
+# the parties: the client reaches them on their client listeners, and a
+# registered client never contacts the coordinator.
 #
 # Targets the cluster most recently started or used (./run-nodes, ./deploy or
 # ./run) unless --one-off/--standing says otherwise, and takes its topology
@@ -50,6 +55,9 @@ ARG_PROGRAM=""
 ARG_EXECUTION_ID=""
 CLIENT_SLOT=""
 OPEN=""
+OPTIONAL=""
+DIRECT=""
+JOIN_OPTIONAL=""
 PHASE=""
 BACKEND=""
 CURVE=""
@@ -60,6 +68,7 @@ while [ $# -gt 0 ]; do
         --program)      ARG_PROGRAM="$2";      shift 2 ;;
         --execution-id) ARG_EXECUTION_ID="$2"; shift 2 ;;
         --client-slot)  CLIENT_SLOT="$2";  shift 2 ;;
+        --optional)     JOIN_OPTIONAL=1;   shift ;;
         --submit-only|--outputs-only)
             [ -z "$PHASE" ] || [ "$PHASE" = "$1" ] || { echo "ERROR: --submit-only and --outputs-only exclude each other" >&2; exit 1; }
             PHASE="$1"; shift ;;
@@ -109,11 +118,14 @@ esac
 resolve_program "$PROGRAM"
 
 # Each party's RPC port on the cluster network, by compose service name: a
-# pinned cluster checks each party's certificate against that name.
+# pinned cluster checks each party's certificate against that name. A direct
+# client also reaches each party's client listener.
 SERVERS=""
+LISTENERS=""
 i=0
 while [ "$i" -lt "$NUM_PARTIES" ]; do
     SERVERS="${SERVERS:+$SERVERS,}party$i:$((16180 + i))"
+    LISTENERS="${LISTENERS:+$LISTENERS,}party$i:$((9100 + i))"
     i=$((i + 1))
 done
 
@@ -124,19 +136,31 @@ set -- \
     --n-parties "$NUM_PARTIES" \
     --threshold "$THRESHOLD" \
     --execution-id "$EXECUTION_ID" \
-    --off-chain-coord coordinator:31415 \
     --coord-cert /app/ids/pub/coord.crt \
     --mpc-backend "${BACKEND:-honeybadger}" \
     --mpc-curve "${CURVE:-bls12-381}" \
     --cert "/app/ids/pub/clients/client${CLIENT_ID}.crt" \
     --key "/app/ids/priv/clients/client${CLIENT_ID}.der"
 
+# A registered client of a direct execution never contacts the coordinator,
+# except to fetch its outputs.
+if [ "$DIRECT" = 1 ] && [ "$PHASE" != --outputs-only ]; then
+    set -- "$@" --client-transport-servers "$LISTENERS"
+    [ "$OPEN" = 1 ] && set -- "$@" --off-chain-coord coordinator:31415
+else
+    set -- "$@" --off-chain-coord coordinator:31415
+fi
+
 # Only an open execution's clients bind a slot at the coordinator; a registered
 # client's certificate names its slot, and the parties refuse --client-slot.
+SLOT_FLAG=--client-slot
 if [ "$PHASE" = --outputs-only ]; then
     :
 elif [ "$OPEN" = 1 ]; then
-    if [ -z "$CLIENT_SLOT" ]; then
+    if [ -n "$JOIN_OPTIONAL" ]; then
+        SLOT_FLAG=--optional-slot
+        CLIENT_SLOT="${CLIENT_SLOT:-0-$((OPTIONAL - 1))}"
+    elif [ -z "$CLIENT_SLOT" ]; then
         SLOTS=$(echo "$CLIENT_IO" | tr , '\n' | grep -c : || true)
         CLIENT_SLOT="0-$((SLOTS - 1))"
     fi
@@ -144,7 +168,7 @@ elif [ -n "$CLIENT_SLOT" ] && [ "$OPEN" != unknown ]; then
     echo "ERROR: execution $EXECUTION_ID registers its clients: client$CLIENT_ID's certificate names its slot; drop the client slot" >&2
     exit 1
 fi
-[ -n "$CLIENT_SLOT" ] && set -- "$@" --client-slot "$CLIENT_SLOT"
+[ -n "$CLIENT_SLOT" ] && set -- "$@" "$SLOT_FLAG" "$CLIENT_SLOT"
 [ -n "$INPUTS" ] && set -- "$@" --inputs "$INPUTS"
 [ -n "$PHASE" ] && set -- "$@" "$PHASE"
 

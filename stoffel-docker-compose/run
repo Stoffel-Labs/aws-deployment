@@ -4,6 +4,8 @@
 # parties. Never touches the containers.
 #
 # Usage: ./run <program> [--entry <name>] [--clients client3.crt:0,client4.crt:1,... | --open]
+#              [--optional-clients <n> [--optional-window <s>] [--optional-inputs <n>]]
+#              [--direct-inputs [--client-grace-period <s>]]
 #
 #   <program>    a name in ../programs/, staged beforehand with ./upload-program
 #                and ./deploy
@@ -13,6 +15,17 @@
 #   --open       name no clients: each slot goes to whoever asks for it first, with
 #                any certificate, e.g. ./run-client 7 "1" (the lowest free slot)
 #                or ./run-client 7 "1" --client-slot 2
+#   --optional-clients
+#                a pool of <n> optional clients for a program that reads
+#                OptionalClientStore, which may join within --optional-window
+#                seconds (default 30), each with --optional-inputs inputs
+#                (default 1): ./run-client <id> <inputs> --optional. Unless
+#                --open, the pool's certificates are client<k>.crt with k
+#                following the required clients'.
+#   --direct-inputs
+#                the clients send their inputs to the parties instead of the
+#                coordinator; the parties wait --client-grace-period seconds
+#                (default 30) for them.
 #
 # The execution ID and program are saved for ./run-client, ./run-with-clients
 # and ./cancel.
@@ -20,7 +33,7 @@ set -e
 . "$(dirname "$0")/common"
 
 usage() {
-    echo "Usage: $0 <program> [--entry <name>] [--clients client3.crt:0,... | --open]" >&2
+    echo "Usage: $0 <program> [--entry <name>] [--clients client3.crt:0,... | --open] [--optional-clients <n> [--optional-window <s>] [--optional-inputs <n>]] [--direct-inputs [--client-grace-period <s>]]" >&2
     exit 1
 }
 
@@ -29,11 +42,21 @@ PROGRAM="${1:?$(usage)}"; shift
 ENTRY="main"
 CLIENTS=""
 OPEN=""
+OPTIONAL=""
+OPTIONAL_WINDOW=30
+OPTIONAL_INPUTS=1
+DIRECT=""
+GRACE_PERIOD=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --entry)   ENTRY="$2";   shift 2 ;;
         --clients) CLIENTS="$2"; shift 2 ;;
         --open)    OPEN=1;       shift ;;
+        --optional-clients)    OPTIONAL="$2";        shift 2 ;;
+        --optional-window)     OPTIONAL_WINDOW="$2"; shift 2 ;;
+        --optional-inputs)     OPTIONAL_INPUTS="$2"; shift 2 ;;
+        --direct-inputs)       DIRECT=1;             shift ;;
+        --client-grace-period) GRACE_PERIOD="$2";    shift 2 ;;
         *) echo "Unknown option: $1" >&2; usage ;;
     esac
 done
@@ -67,13 +90,13 @@ if [ -n "$CLIENT_IO" ]; then
             SLOT=$((SLOT + 1))
         done
     fi
-elif [ -n "$CLIENTS$OPEN" ]; then
+elif [ -n "$CLIENTS$OPEN" ] && [ -z "$OPTIONAL" ]; then
     echo "ERROR: $PROGRAM_BASENAME has no clients" >&2
     exit 1
 fi
 if [ -n "$OPEN" ]; then
     set -- "$@" --open-admission
-else
+elif [ -n "$CLIENTS" ]; then
     for CLIENT in $(echo "$CLIENTS" | tr , ' '); do
         CERT="${CLIENT%:*}"
         if [ ! -f "$IDS_DIR/pub/clients/$CERT" ]; then
@@ -83,6 +106,30 @@ else
         set -- "$@" --client "${CLIENT##*:}=/app/ids/pub/clients/$CERT"
     done
 fi
+if [ -n "$OPTIONAL" ]; then
+    set -- "$@" --optional-clients "$OPTIONAL" --optional-window "$OPTIONAL_WINDOW" \
+        --optional-inputs "$OPTIONAL_INPUTS"
+    if [ -z "$OPEN" ]; then
+        REQUIRED=$(echo "$CLIENT_IO" | tr , '\n' | grep -c : || true)
+        K=0
+        while [ "$K" -lt "$OPTIONAL" ]; do
+            CERT="client$((REQUIRED + K)).crt"
+            if [ ! -f "$IDS_DIR/pub/clients/$CERT" ]; then
+                echo "ERROR: $IDS_DIR/pub/clients/$CERT not found" >&2
+                exit 1
+            fi
+            set -- "$@" --optional-client "$K=/app/ids/pub/clients/$CERT"
+            K=$((K + 1))
+        done
+    fi
+fi
+if [ -n "$DIRECT" ]; then
+    set -- "$@" --direct-inputs
+    [ -z "$GRACE_PERIOD" ] || set -- "$@" --client-grace-period "$GRACE_PERIOD"
+elif [ -n "$GRACE_PERIOD" ]; then
+    echo "ERROR: --client-grace-period needs --direct-inputs" >&2
+    exit 1
+fi
 
 echo "Submitting execution..."
 echo "  program:      $PROGRAM_BASENAME ($PROGRAM_ID)"
@@ -90,6 +137,8 @@ echo "  entry:        $ENTRY"
 echo "  client slots: ${CLIENT_IO:-none} (inputs:outputs)"
 if [ -n "$OPEN" ]; then CLIENTS="whoever comes first"; fi
 echo "  clients:      ${CLIENTS:-none}"
+[ -z "$OPTIONAL" ] || echo "  optional:     $OPTIONAL within ${OPTIONAL_WINDOW}s, $OPTIONAL_INPUTS input(s) each"
+[ -z "$DIRECT" ] || echo "  inputs:       directly at the parties"
 
 SUBMITTED=$(coord_ctl submit "$@")
 EXECUTION_ID=$(echo "$SUBMITTED" | sed -n 's/^\([0-9a-f]\{64\}\) .*/\1/p')
@@ -103,6 +152,8 @@ PROGRAM="$PROGRAM_BASENAME"
 EXECUTION_ID="$EXECUTION_ID"
 CLIENT_IO="$CLIENT_IO"
 OPEN="$OPEN"
+OPTIONAL="$OPTIONAL"
+DIRECT="$DIRECT"
 BACKEND=$BACKEND
 CURVE=$CURVE
 EOS
