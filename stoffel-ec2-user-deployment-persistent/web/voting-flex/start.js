@@ -395,7 +395,7 @@ function showResult(executionId, roster, endpoints) {
     voteLinkLabel.textContent = `Send this link to the browser voter(s): ${voters}`;
     voteLinkInput.value = link;
     if (qrCode) qrCode.makeCode(link);
-    else qrCode = new QRCode(voteQrCode, { text: link, width: 180, height: 180 });
+    else qrCode = new QRCode(voteQrCode, { text: link, width: 180, height: 180, correctLevel: QRCode.CorrectLevel.M });
   }
 
   nativeResult.hidden = nativeSeats.length === 0;

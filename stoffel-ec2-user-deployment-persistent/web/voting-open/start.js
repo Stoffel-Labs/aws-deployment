@@ -268,7 +268,7 @@ form.addEventListener("submit", async (event) => {
     voteLinkInput.value = link;
     nativeCommandInput.value = nativeCommandFor(status.execution_id);
     if (qrCode) qrCode.makeCode(link);
-    else qrCode = new QRCode(voteQrCode, { text: link, width: 180, height: 180 });
+    else qrCode = new QRCode(voteQrCode, { text: link, width: 180, height: 180, correctLevel: QRCode.CorrectLevel.M });
     resultPanel.hidden = false;
     setStatus(`Waiting for ${SEATS} voters to join`, "ready");
 

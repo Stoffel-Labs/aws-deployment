@@ -16,11 +16,19 @@ const result = document.querySelector("#register-result");
 // device (e.g. a laptop, when they meant to register a phone's passkey) switch without
 // needing the link resent. Static for the page's whole lifetime, so unlike start.js's
 // vote-link QR code, this only ever needs to be drawn once, not re-rendered.
-new QRCode(document.querySelector("#register-qr-code"), {
-  text: window.location.href,
-  width: 180,
-  height: 180,
-});
+// Level M: at the library's default (H) it cannot encode some lengths, among them the ~200
+// characters of a deployed registration link, and throws. The code is only a convenience, so
+// a failure to draw it must not stop registration.
+try {
+  new QRCode(document.querySelector("#register-qr-code"), {
+    text: window.location.href,
+    width: 180,
+    height: 180,
+    correctLevel: QRCode.CorrectLevel.M,
+  });
+} catch (error) {
+  console.warn("could not draw the registration link's QR code", error);
+}
 
 function setStatus(label, state = "") {
   statusLabel.textContent = label;
