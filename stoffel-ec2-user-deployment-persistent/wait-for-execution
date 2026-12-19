@@ -10,7 +10,7 @@
 # Usage: API_KEY=... ./wait-for-execution <execution_id>
 set -e
 
-DEFAULT_API_URL="https://m29dm05475.execute-api.eu-north-1.amazonaws.com/prod"
+DEFAULT_API_URL="https://kzrkxwku7l.execute-api.eu-north-1.amazonaws.com/prod"
 
 usage() {
     echo "Usage: API_KEY=... $0 <execution_id>" >&2

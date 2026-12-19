@@ -5,7 +5,7 @@
 # Usage: API_KEY=... ./list-programs
 set -e
 
-DEFAULT_API_URL="https://m29dm05475.execute-api.eu-north-1.amazonaws.com/prod"
+DEFAULT_API_URL="https://kzrkxwku7l.execute-api.eu-north-1.amazonaws.com/prod"
 
 if [ -z "$API_KEY" ]; then
     echo "ERROR: API_KEY is not set. Usage: API_KEY=... $0" >&2

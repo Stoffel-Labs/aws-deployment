@@ -21,8 +21,8 @@
 # Usage: API_KEY=... ./run-program <program-name> [--entry <name>] [--n-clients <n>] [--clients cert0.crt:0,...]
 set -e
 
-DEFAULT_API_URL="https://m29dm05475.execute-api.eu-north-1.amazonaws.com/prod"
-DEFAULT_WEB_URL="https://d1nyapyurezl66.cloudfront.net"
+DEFAULT_API_URL="https://kzrkxwku7l.execute-api.eu-north-1.amazonaws.com/prod"
+DEFAULT_WEB_URL="https://d1ll4mxtyrvh1d.cloudfront.net"
 
 usage() {
     echo "Usage: $0 <program-name> [--entry <name>] [--n-clients <n>] [--clients cert0.crt:0,...]" >&2
