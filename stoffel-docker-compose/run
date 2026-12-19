@@ -6,6 +6,7 @@
 # Usage: ./run <program> [--entry <name>] [--clients client3.crt:0,client4.crt:1,... | --open]
 #              [--optional-clients <n> [--optional-window <s>] [--optional-inputs <n>]]
 #              [--direct-inputs [--client-grace-period <s>]]
+#              [--tenant-id <64-hex> [--storage-instance-id <64-hex>]]
 #
 #   <program>    a name in ../programs/, staged beforehand with ./upload-program
 #                and ./deploy
@@ -26,6 +27,11 @@
 #                the clients send their inputs to the parties instead of the
 #                coordinator; the parties wait --client-grace-period seconds
 #                (default 30) for them.
+#   --tenant-id, --storage-instance-id
+#                keep the program's LocalStorage in the parties' durable store
+#                instead of a scratch store dropped with the execution. The
+#                scope is the tenant (and instance) together with the program
+#                build: executions of every entry of the same build share it.
 #
 # The execution ID and program are saved for ./run-client, ./run-with-clients
 # and ./cancel.
@@ -33,7 +39,7 @@ set -e
 . "$(dirname "$0")/common"
 
 usage() {
-    echo "Usage: $0 <program> [--entry <name>] [--clients client3.crt:0,... | --open] [--optional-clients <n> [--optional-window <s>] [--optional-inputs <n>]] [--direct-inputs [--client-grace-period <s>]]" >&2
+    echo "Usage: $0 <program> [--entry <name>] [--clients client3.crt:0,... | --open] [--optional-clients <n> [--optional-window <s>] [--optional-inputs <n>]] [--direct-inputs [--client-grace-period <s>]] [--tenant-id <64-hex> [--storage-instance-id <64-hex>]]" >&2
     exit 1
 }
 
@@ -47,6 +53,8 @@ OPTIONAL_WINDOW=30
 OPTIONAL_INPUTS=1
 DIRECT=""
 GRACE_PERIOD=""
+TENANT=""
+STORAGE_INSTANCE=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --entry)   ENTRY="$2";   shift 2 ;;
@@ -57,9 +65,15 @@ while [ $# -gt 0 ]; do
         --optional-inputs)     OPTIONAL_INPUTS="$2"; shift 2 ;;
         --direct-inputs)       DIRECT=1;             shift ;;
         --client-grace-period) GRACE_PERIOD="$2";    shift 2 ;;
+        --tenant-id)           TENANT="$2";          shift 2 ;;
+        --storage-instance-id) STORAGE_INSTANCE="$2"; shift 2 ;;
         *) echo "Unknown option: $1" >&2; usage ;;
     esac
 done
+if [ -n "$STORAGE_INSTANCE" ] && [ -z "$TENANT" ]; then
+    echo "ERROR: --storage-instance-id needs --tenant-id" >&2
+    exit 1
+fi
 if [ -n "$OPEN" ] && [ -n "$CLIENTS" ]; then
     echo "ERROR: --open names no clients; drop --clients" >&2
     exit 1
@@ -94,6 +108,8 @@ elif [ -n "$CLIENTS$OPEN" ] && [ -z "$OPTIONAL" ]; then
     echo "ERROR: $PROGRAM_BASENAME has no clients" >&2
     exit 1
 fi
+[ -z "$TENANT" ] || set -- "$@" --tenant-id "$TENANT"
+[ -z "$STORAGE_INSTANCE" ] || set -- "$@" --storage-instance-id "$STORAGE_INSTANCE"
 if [ -n "$OPEN" ]; then
     set -- "$@" --open-admission
 elif [ -n "$CLIENTS" ]; then
