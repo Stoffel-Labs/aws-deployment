@@ -183,6 +183,8 @@ class StoffelVMCoordinatorStack(Stack):
             "STOFFEL_THRESHOLD": str(self.THRESHOLD),
             "STOFFEL_ENTRY": "main",
             "STOFFEL_COORD_ADDR": coord_addr,
+            # The coordinator's own certificate; entrypoint.sh requires it.
+            "STOFFEL_COORD_CERT": "/app/ids/pub/coord.crt",
         #    "STOFFEL_EXPECTED_CLIENTS": "/app/ids/pub/clients/client0.crt,/app/ids/pub/clients/client1.crt",
             "RUST_LOG": "info",
             "RUST_BACKTRACE": "1",

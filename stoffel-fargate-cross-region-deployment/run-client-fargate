@@ -166,6 +166,8 @@ env = [
     {'name': 'STOFFEL_N_PARTIES', 'value': num_parties},
     {'name': 'STOFFEL_THRESHOLD', 'value': threshold},
     {'name': 'STOFFEL_COORD_ADDR', 'value': coord_addr},
+    # The coordinator's own certificate; entrypoint.sh requires it.
+    {'name': 'STOFFEL_COORD_CERT', 'value': '/app/ids/pub/coord.crt'},
     {'name': 'STOFFEL_EXECUTION_ID', 'value': execution_id},
     {'name': 'STOFFEL_CERT', 'value': f'/app/ids/pub/clients/client{client_id}.crt'},
     {'name': 'STOFFEL_KEY', 'value': f'/app/ids/priv/clients/client{client_id}.der'},

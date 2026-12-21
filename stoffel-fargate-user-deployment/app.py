@@ -186,6 +186,8 @@ class StoffelUserDeploymentStack(Stack):
             "STOFFEL_THRESHOLD": str(self.THRESHOLD),
             "STOFFEL_ENTRY": "main",
             "STOFFEL_COORD_ADDR": coord_addr,
+            # The coordinator's own certificate; entrypoint.sh requires it.
+            "STOFFEL_COORD_CERT": f"{self.IDS_MOUNT}/pub/coord.crt",
             "RUST_LOG": "info",
             "RUST_BACKTRACE": "1",
             "STOFFEL_SKIP_HOST_WAIT": "true",

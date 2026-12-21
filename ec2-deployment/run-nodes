@@ -95,6 +95,7 @@ COMMON_ENV="-e STOFFEL_AUTH_TOKEN=$AUTH_TOKEN \
   -e STOFFEL_PROGRAM=/app/programs/client_sub_order.stflb \
   -e STOFFEL_ENTRY=main \
   -e STOFFEL_COORD_ADDR=$COORD_ADDR \
+  -e STOFFEL_COORD_CERT=/app/ids/pub/coord.crt \
   -e STOFFEL_EXPECTED_CLIENTS=/app/ids/pub/clients/client0.crt,/app/ids/pub/clients/client1.crt"
 
 # --- Coordinator ---

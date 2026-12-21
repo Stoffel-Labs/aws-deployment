@@ -588,6 +588,9 @@ env = {
     'STOFFEL_MPC_BACKEND': backend,
     'STOFFEL_MPC_CURVE': curve,
     'STOFFEL_COORD_ADDR': coord_addr,
+    # The coordinator's own certificate (run-coord --server-cert); entrypoint.sh
+    # requires it and has no default.
+    'STOFFEL_COORD_CERT': '/app/ids/pub/coord.crt',
     # Must match the execution ID the coordinator was one-off-registered
     # for (see build_coord_script) — entrypoint.sh requires this for
     # leader/party roles and passes it through as stoffel-run's

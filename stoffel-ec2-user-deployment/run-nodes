@@ -299,6 +299,9 @@ env = {
     'STOFFEL_MPC_BACKEND': backend,
     'STOFFEL_MPC_CURVE': curve,
     'STOFFEL_COORD_ADDR': coord_addr,
+    # The coordinator's own certificate (run-coord --server-cert); entrypoint.sh
+    # requires it and has no default.
+    'STOFFEL_COORD_CERT': '/app/ids/pub/coord.crt',
     # docker/entrypoint.sh turns this into stoffel-run's --allow-self-signed-cohort.
     'STOFFEL_ALLOW_SELF_SIGNED_COHORT': 'true',
 }
