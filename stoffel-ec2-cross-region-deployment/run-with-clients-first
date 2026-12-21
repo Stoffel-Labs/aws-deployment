@@ -1,108 +1,35 @@
 #!/bin/sh
 # Like run-with-clients, but starts the coordinator, then the clients, then
-# the nodes -- instead of nodes-then-clients.
+# the parties, instead of the parties before the clients.
 #
-# run-with-clients starts run-nodes (coordinator + every party, which
-# includes the parties' full Preprocessing round) and only then starts the
-# clients. By the time each client process has spun up, connected to the
-# coordinator and every party server, and reserved its input mask indices,
-# InputMaskReservation can end up dominating the whole run: preprocessing
-# already finished while N client processes were still starting from cold,
-# so the coordinator's InputMaskReservation round sits open waiting for every
-# client to actually show up and reserve.
+# The coordinator mints the execution ID when it starts, and every party's
+# Elastic IP is known from CloudFormation, so client-env.sh has all a client
+# needs before any party runs. Clients started then connect to the
+# coordinator and wait there for the parties, so the input phase does not
+# wait for client processes to start from cold after preprocessing.
 #
-# stoffel-run's off-chain coordinator client (see
-# run_avss/hb_offchain_coordinator_client_for_* in
-# StoffelVM/crates/stoffel-vm-runner/src/bin/stoffel-run.rs) connects to the
-# coordinator RPC and calls coord.wait_for_round(Round::Preprocessing), then
-# wait_for_round(Round::InputMaskReservation), *before* it ever needs to
-# reach a party -- it only dials the party RPC servers (--servers) after
-# InputMaskReservation opens and it has reserved its indices via the
-# coordinator. So a client can be started as soon as the coordinator alone is
-# up: it just sits connected, waiting on those rounds, until the parties
-# (started afterwards) actually reach them. Every party's public IP is known
-# up front from CloudFormation (Elastic IPs allocated at `cdk deploy` time)
-# regardless of whether the parties are actually running yet, so
-# client-env.sh already has everything a client needs even before any party
-# has started -- see run-nodes' --coord-only/--parties-only split.
+#   1. run-nodes --coord-only: the coordinator alone.
+#   2. One client per client slot (see client-helpers).
+#   3. run-nodes --parties-only: the parties of the same run.
 #
-# This script exploits that ordering:
-#   1. Start the coordinator alone (run-nodes --coord-only, which also polls
-#      the coordinator's RPC port until it's actually accepting connections
-#      -- see wait_port in run-nodes -- since unlike the party-RPC path, the
-#      client's initial connection to the coordinator has no retry logic).
-#   2. Start every client against it; each blocks on Round::Preprocessing
-#      then Round::InputMaskReservation.
-#   3. Only then start the parties (run-nodes --parties-only).
-# Preprocessing then runs while every client is already connected and
-# waiting, so InputMaskReservation only has to wait for the parties' own
-# round transition, not for N client processes to spin up from cold.
-#
-# Usage is otherwise identical to run-with-clients -- see its header for the
-# full option reference (client-index/input-slot layout, etc).
-#
-# Usage: ./run-with-clients-first <program.stflb> <N> [--client-input-count <n>] [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>]
-#   e.g. ./run-with-clients-first client_mul.stflb 4 --client-input-count 3 --num-parties 4 --threshold 1
+# Usage: ./run-with-clients-first <program> [run-nodes options]
+#   e.g. ./run-with-clients-first client_mul.stflb --num-parties 5 --threshold 1
 
 set -e
 
-usage() { echo "Usage: $0 <program.stflb> <N> [--client-input-count <n>] [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>]" >&2; exit 1; }
-
-PROGRAM="${1:?$(usage)}"; shift
-N="${1:?$(usage)}"; shift
-
-CLIENT_INPUT_COUNT=1
-NUM_PARTIES=4
-THRESHOLD=1
-REST_COUNT=$#
-i=0
-while [ "$i" -lt "$REST_COUNT" ]; do
-    case "$1" in
-        --client-input-count) CLIENT_INPUT_COUNT="$2"; shift 2; i=$((i + 2)) ;;
-        --num-parties) NUM_PARTIES="$2"; set -- "$@" "$1" "$2"; shift 2; i=$((i + 2)) ;;
-        --threshold) THRESHOLD="$2"; set -- "$@" "$1" "$2"; shift 2; i=$((i + 2)) ;;
-        *) set -- "$@" "$1"; shift; i=$((i + 1)) ;;
-    esac
-done
-
+PROGRAM="${1:?Usage: $0 <program> [run-nodes options]}"; shift
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
-RUN_CLIENT="$DIR/run-client"
+echo "=== Phase 1/3: starting the coordinator ==="
+"$DIR/run-nodes" "$PROGRAM" --coord-only "$@"
 
-echo "=== Phase 1/3: starting coordinator only ==="
-"$DIR/run-nodes" "$PROGRAM" --n-input-clients "$N" --client-input-count "$CLIENT_INPUT_COUNT" --coord-only "$@"
+echo "=== Phase 2/3: starting the clients ==="
+CLIENT_PIDS=""
+. "$DIR/client-helpers"
+start_clients
 
+echo "=== Phase 3/3: starting the parties ==="
+"$DIR/run-nodes" "$PROGRAM" --parties-only "$@"
 
-# RUN_TS comes from run-env.sh, written by the --coord-only run-nodes call
-# above, so this run's client-logs/<RUN_TS>/ shares its timestamp with the
-# same run's logs/<RUN_TS>.txt and profiles/<RUN_TS>/ -- see run-with-clients
-# for the same convention.
-. "$DIR/run-env.sh"
-CLIENT_LOG_DIR="$DIR/client-logs/$RUN_TS"
-mkdir -p "$CLIENT_LOG_DIR"
-echo "Client logs: $CLIENT_LOG_DIR/client<i>.log"
-
-echo "=== Phase 2/3: starting $N clients (each connects now and waits on the coordinator for InputMaskReservation) ==="
-i=0
-while [ "$i" -lt "$N" ]; do
-    INPUTS=""
-    j=0
-    while [ "$j" -lt "$CLIENT_INPUT_COUNT" ]; do
-        INPUTS="${INPUTS:+$INPUTS,}$i"
-        j=$((j + 1))
-    done
-    CLIENT_ARGS="$INPUTS $((i * CLIENT_INPUT_COUNT))"
-    "$RUN_CLIENT" "$i" $CLIENT_ARGS --num-parties "$NUM_PARTIES" --threshold "$THRESHOLD" --outputs 0 \
-        2>&1 | CLIENT_LOG_FILE="$CLIENT_LOG_DIR/client$i.log" perl -MTime::HiRes=gettimeofday -ne '
-            BEGIN { open($fh, ">", $ENV{CLIENT_LOG_FILE}) or die $!; $fh->autoflush(1); }
-            ($s, $us) = gettimeofday();
-            @t = localtime($s);
-            printf $fh ("%02d:%02d:%02d.%03d %s", $t[2], $t[1], $t[0], $us / 1000, $_);
-            print;
-        ' &
-    echo "Started client $i"
-    i=$((i + 1))
-done
-
-echo "=== Phase 3/3: starting parties (preprocessing runs now, with every client already connected) ==="
-"$DIR/run-nodes" "$PROGRAM" --n-input-clients "$N" --client-input-count "$CLIENT_INPUT_COUNT" --parties-only "$@"
+wait_clients
+echo "All clients finished; their logs are in client-logs/$RUN_TS/."

@@ -1,0 +1,54 @@
+#!/bin/sh
+# Sourced by run-with-clients and run-with-clients-first (after `DIR=...`).
+
+# start_clients [run-client options] — start one client per client slot of the
+# current run in the background, each logging to
+# client-logs/<RUN_TS>/client<i>.log with millisecond timestamps, and add their
+# PIDs to CLIENT_PIDS.
+#
+# The slots and how many inputs each takes come from CLIENT_IO in
+# client-env.sh (written by run-nodes, also by run-nodes --coord-only). The
+# client of slot i is ../ids' client i and sends the value i once per input;
+# a slot without inputs only fetches its outputs.
+start_clients() {
+    . "$DIR/client-env.sh"
+    . "$DIR/run-env.sh"
+    CLIENT_LOG_DIR="$DIR/client-logs/$RUN_TS"
+    mkdir -p "$CLIENT_LOG_DIR"
+    echo "Client logs: $CLIENT_LOG_DIR/client<i>.log"
+    if [ "$CLIENT_IO" = "-" ]; then
+        echo "The program has no client slots."
+        return 0
+    fi
+    i=0
+    for PAIR in $(echo "$CLIENT_IO" | tr ',' ' '); do
+        N_INPUTS="${PAIR%%:*}"
+        INPUTS=""
+        j=0
+        while [ "$j" -lt "$N_INPUTS" ]; do
+            INPUTS="${INPUTS:+$INPUTS,}$i"
+            j=$((j + 1))
+        done
+        # shellcheck disable=SC2086
+        "$DIR/run-client" "$i" $INPUTS "$@" 2>&1 \
+            | CLIENT_LOG_FILE="$CLIENT_LOG_DIR/client$i.log" perl -MTime::HiRes=gettimeofday -ne '
+                BEGIN { open($fh, ">", $ENV{CLIENT_LOG_FILE}) or die $!; $fh->autoflush(1); }
+                ($s, $us) = gettimeofday();
+                @t = localtime($s);
+                printf $fh ("%02d:%02d:%02d.%03d %s", $t[2], $t[1], $t[0], $us / 1000, $_);
+                print;
+            ' &
+        CLIENT_PIDS="$CLIENT_PIDS $!"
+        echo "Started client $i (${N_INPUTS} input(s))"
+        i=$((i + 1))
+    done
+}
+
+# wait_clients — wait for every client start_clients started. Each PID is its
+# pipeline's last command (the timestamping perl), so whether a client
+# succeeded is in its log, not in an exit status.
+wait_clients() {
+    for PID in $CLIENT_PIDS; do
+        wait "$PID" || true
+    done
+}

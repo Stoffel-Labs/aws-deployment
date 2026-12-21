@@ -35,7 +35,8 @@ def _load_regions():
 
 COORD_REGION, PARTY_REGIONS = _load_regions()
 N_PARTIES = len(PARTY_REGIONS)
-DEFAULT_NUM_NODES = 4
+# HoneyBadger, the default backend, needs at least 5 parties (AVSS: 4).
+DEFAULT_NUM_NODES = 5
 DEFAULT_THRESHOLD = 1
 
 # Constants to change instance sizes later — instances are persistent
@@ -113,30 +114,16 @@ class StoffelCoordinatorStack(Stack):
             directory="../stoffel-mpc-coordinator",
             platform=ecr_assets.Platform.LINUX_ARM64,
             file="Dockerfile.benchmark",
-            # Dockerfile.benchmark's `COPY --from=stoffelvm` pulls in
-            # StoffelVM source (its Cargo.toml patches stoffel-vm-types to
-            # a local path there) — this supplies that named build context.
-            # Must be absolute: docker resolves relative build-context paths
-            # against its own cwd, which is the bundled asset staging dir
-            # under cdk.out, not this repo checkout.
             build_contexts={
-                "stoffelvm": os.path.join(
-                    os.path.dirname(os.path.abspath(__file__)), "..", "StoffelVM"
-                ),
                 # bpftrace scripts from aws-deployment/profiles/. Dockerfile.benchmark
                 # installs bpftrace and copies every *.bt file to /app/ only when this
                 # context is passed; run-nodes then runs /app/profile.bt against run-coord.
+                # The image always keeps run-coord's symbols and frame pointers, so the
+                # stack samples resolve to function names.
                 "profiles": os.path.join(
                     os.path.dirname(os.path.abspath(__file__)), "..", "profiles"
                 ),
             },
-            # Keeps run-coord's symbol table (skips strip) and forces frame
-            # pointers so bpftrace's ustack sampling — always on, see
-            # run-nodes' bpftrace_snippet — resolves to real function names
-            # and can actually walk more than one frame deep. Costs a
-            # somewhat larger, marginally different-codegen binary; worth it
-            # since this deployment's whole purpose is profiling.
-            build_args={"PROFILE_BUILD": "true"},
         )
 
         instance = ec2.Instance(
@@ -236,9 +223,6 @@ class StoffelPartyStack(Stack):
         sg.add_ingress_rule(any4, ec2.Port.tcp(rpc_port))
         sg.add_ingress_rule(any4, ec2.Port.udp(rpc_port))
         sg.add_ingress_rule(any4, ec2.Port.icmp_ping())
-        if party_id == 0:
-            sg.add_ingress_rule(any4, ec2.Port.tcp(10000))
-            sg.add_ingress_rule(any4, ec2.Port.udp(10000))
 
         log_group = logs.LogGroup(self, "Logs", retention=logs.RetentionDays.ONE_WEEK)
 
@@ -265,7 +249,7 @@ class StoffelPartyStack(Stack):
             # push. extra_hash forces a distinct asset per party so each
             # stack publishes independently.
             # See the matching build_args note in StoffelCoordinatorStack —
-            # keeps stoffel-run's symbols and frame pointers so bpftrace's
+            # keeps stoffel's symbols and frame pointers so bpftrace's
             # always-on ustack sampling resolves to real function names.
             build_args={"PROFILE_BUILD": "true"},
             extra_hash=str(party_id),

@@ -1,6 +1,6 @@
 # Stoffel EC2 Cross-Region Deployment
 
-Runs a 10-party StoffelVM MPC cluster with **each party node in its own AWS
+Runs a StoffelVM MPC cluster (one party per region in `regions.conf`) with **each party node in its own AWS
 region**, plus an off-chain coordinator in a dedicated region — the same
 topology as `../stoffel-fargate-cross-region-deployment`, but on long-lived
 EC2 instances instead of ECS Fargate tasks.
@@ -35,12 +35,11 @@ anything*. That address book gets embedded directly into every node's
 finishing its own work — no waiting on a file, no sidecar container, no
 polling loop.
 
-This also simplifies orchestration: the Fargate version has to launch
-party0 first, wait for its ENI's public IP, and only then compute the
-bootstrap address for parties 1-9. Here, party0's address is already known,
-so `run-nodes` only waits for party0's *container* to actually start (the
-underlying P2P bootstrap protocol still needs party0 listening before others
-dial it) — it never needs to look up an IP mid-run.
+This also simplifies orchestration: every party is given every other
+party's address (`STOFFEL_PEERS`) up front, so all parties start at once and
+dial each other until the mesh is complete — `run-nodes` never needs to look
+up an IP mid-run, and clients can be pointed at the parties before any of
+them runs (see `run-with-clients-first`).
 
 ## Regions
 
@@ -111,7 +110,7 @@ cdk deploy "Stoffel*" --concurrency 4
 ```
 
 Same `extra_hash=str(party_id)` trick as the Fargate deployment is used on
-the party image asset, so all 10 party stacks publish independently and
+the party image asset, so all party stacks publish independently and
 `--concurrency` is safe.
 
 `cdk deploy` provisions the EC2 instances and Elastic IPs but does **not**
@@ -126,19 +125,38 @@ with an SSM error immediately after a fresh deploy, wait a minute and retry.
 # 1. Upload a compiled program to the shared S3 bucket
 ./upload-program client_mul.stflb
 
-# 2. Start the party nodes (writes client-env.sh and log-env.sh)
-./run-nodes client_mul.stflb
+# 2. Start one execution: the coordinator, then the parties
+#    (writes client-env.sh and log-env.sh)
+./run-nodes client_mul.stflb --num-parties 5 --threshold 1
 
-# 3. Run a client (in a separate terminal, once nodes are up)
-./run-client 0 "input_value"   # client 0
-./run-client 1 "input_value"   # client 1
+# 3. Run one client per client slot (in a separate terminal)
+./run-client 0 "3"   # slot 0, ../ids' client 0
+./run-client 1 "4"   # slot 1, ../ids' client 1
 ```
 
-To start the cluster and run N clients in one call, use `run-with-clients`
-instead of steps 2-3:
+`run-nodes` runs `run-coord --one-off`: the coordinator registers one
+execution of the program, mints its execution ID and publishes it to the
+parties, and exits once the execution has finished. What it registers - the
+program's ID and what each client slot sends and receives - is read from
+the program's manifest with the local `../StoffelVM/target/release/stoffel`
+(the binary `run-client` uses too), so build it first. A program that takes
+any number of clients needs `--n-clients <n>`.
+
+`run-client` reads the minted execution ID, the program, the party
+addresses, the threshold, backend and curve from `client-env.sh`. Pass
+`--submit-only` to leave once the inputs are in, and fetch the outputs later
+with `--outputs-only`.
+
+HoneyBadger (the default backend) needs at least 5 parties, AVSS at least 4,
+and either needs at least `2t+1`.
+
+To start the cluster and run every client slot in one call (client `i`
+sends the value `i` for each of its inputs), use `run-with-clients` instead
+of steps 2-3; `run-with-clients-first` starts the clients before the
+parties:
 
 ```sh
-./run-with-clients client_mul.stflb 4 --client-input-count 3
+./run-with-clients client_mul.stflb --num-parties 5 --threshold 1
 ```
 
 ### Certificate trust
@@ -149,15 +167,16 @@ use the self-signed identities from `../ids`, so they all run with
 `STOFFEL_ALLOW_SELF_SIGNED_COHORT`, on every party): TLS encrypts every
 connection but does not authenticate the peer. Pinning a cohort CA root
 (`--cohort-ca-root`) requires addressing the coordinator and parties by the
-DNS names their certificates carry; stoffel-run accepts IP addresses only when
+DNS names their certificates carry; `stoffel` accepts IP addresses only when
 self-signed certificates are allowed. See StoffelVM's README, "Cohort CA root
 and endpoint addressing".
 
 ## Profiling
 
-Both images ship `bpftrace`. `run-nodes` launches it automatically in the
-background inside every node's and the coordinator's container (targeting
-`stoffel-run`/`run-coord` by process name, via `/app/profile.bt` — an
+The coordinator image ships `bpftrace`; the party image does not, so on the
+parties the profiling step is skipped. `run-nodes` launches it automatically
+in the background inside the coordinator's container (targeting `run-coord`
+by process name, via `/app/profile.bt` — an
 on-CPU stack sampler + per-syscall latency histogram, see that file's header
 for details) — no flag needed, it's on for every run. Getting bpftrace to
 attach requires the containers to run `--privileged` with `/sys/kernel/debug`
@@ -182,27 +201,12 @@ pulls every instance's file down into `profiles/<RUN_TS>/<name>.bpftrace.txt`
 (`RUN_TS` from `run-env.sh`, shared with that same run's `client-logs/<RUN_TS>/`
 and `logs/<RUN_TS>.txt`) alongside everything else it already collects.
 
-Both images build with `PROFILE_BUILD=true` by default (`app.py`'s
-`build_args`), which keeps `stoffel-run`/`run-coord` unstripped with frame
-pointers — the other half of clean user-stack symbolication, since even
+Both images keep their binaries' symbols and frame pointers (the party
+image via `PROFILE_BUILD=true` in `app.py`'s `build_args`, the coordinator
+image always) — the other half of clean user-stack symbolication, since even
 with `--pid=host` a stripped binary or an unwind that loses the frame chain
 after one hop still prints addresses. Kernel stacks resolve via kallsyms
 regardless of either setting.
-
-## Auth token
-
-If your deployment requires an auth token, pass it via CDK context at
-deploy time — same as the Fargate deployment. It's written into each
-instance's user data (`/etc/stoffel-env`) and picked up by `run-nodes` via
-`docker run --env-file`, so it doesn't need to be re-supplied per run:
-
-```sh
-cdk deploy --all --context auth_token=<token>
-```
-
-Changing the token requires a redeploy that replaces the instance (user
-data only runs on first boot) — a plain `cdk deploy` with a new
-`auth_token` won't retroactively update an already-running instance.
 
 ## Benchmarking
 
@@ -218,9 +222,11 @@ Runs `n_iterations` rounds and appends timing and memory metrics per node
 | Script | Description |
 |---|---|
 | `upload-program <file.stflb>` | Upload a compiled program to the shared S3 bucket |
-| `run-nodes <file.stflb>` | Resolve every node's address, then start the coordinator, party0, and parties 1-9 via SSM |
-| `run-client <id> [inputs] [--num-parties <n>] [--threshold <t>]` | Run a client locally against the deployed nodes |
-| `run-with-clients <file.stflb> <N> [--client-input-count <n>] [--num-parties <n>] [--threshold <t>]` | Start the cluster with `--input-total` set for `N` clients, then run all `N` clients |
+| `run-nodes <file.stflb> [--n-clients <n>] [--num-parties <n>] [--threshold <t>] [--backend <b>] [--coord-only \| --parties-only]` | Resolve every node's address, then start the one-off coordinator and every party via SSM |
+| `run-client <id> [inputs] [--submit-only \| --outputs-only]` | Run client `id` locally against the run in `client-env.sh` |
+| `run-with-clients <file.stflb> [run-nodes options]` | Start the cluster, then one client per client slot of the program |
+| `run-with-clients-first <file.stflb> [run-nodes options]` | Same, but starts the clients before the parties |
+| `node_scripts.py` | Builds the scripts `run-nodes` sends to the instances, and reads the program's client slots from its manifest |
 | `run-exp <file.stflb> [n]` | Run `n` benchmark iterations, write results to `results.csv` |
 | `ping-matrix` | Wait for the last run's containers to stop, then build a full-mesh RTT matrix from their ping output |
 | `get-aws-logs` | Show CloudWatch log group/stream info for the last run, across all regions involved |
@@ -233,9 +239,8 @@ Runs `n_iterations` rounds and appends timing and memory metrics per node
 
 | Context key | Default | Description |
 |---|---|---|
-| `auth_token` | `""` | `STOFFEL_AUTH_TOKEN`, baked into every instance's `/etc/stoffel-env` at deploy time |
-| `num_nodes` | `4` | Number of party regions (from `regions.conf`) to deploy persistent instances for |
-| `threshold` | `1` | MPC threshold `t`; `num_nodes` must be >= `2t+1` |
+| `num_nodes` | `5` | Number of party regions (from `regions.conf`) to deploy persistent instances for |
+| `threshold` | `1` | MPC threshold `t`; `num_nodes` must be >= `2t+1` (and HoneyBadger needs 5 parties) |
 
 ## Notes
 

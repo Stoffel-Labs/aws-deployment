@@ -1,92 +1,22 @@
 #!/bin/sh
-# Start the cross-region cluster and run N clients sequentially.
-# The i-th client (0-indexed) is invoked as:
-#   run-client i "i,i,...,i" i*COUNT
-# where "i,i,...,i" repeats i COUNT times (COUNT = --client-input-count, default 1)
-# and the reserved client-index is the start of that client's block of COUNT
-# input slots.
+# Start the cross-region cluster for one run of a program, then one client per
+# client slot (see client-helpers), and wait for the clients to finish.
 #
-# N is passed to run-nodes as --n-input-clients and COUNT as
-# --client-input-count, so run-nodes can build the same expected-clients
-# list (capped to the first N client certs in ../ids) and derive the same
-# input total (N * COUNT) that the coordinator and parties are started
-# expecting.
+# All options are passed to run-nodes (--n-clients, --num-parties,
+# --threshold, --backend, --curve, --input-path-profile).
 #
-# --num-parties/--threshold (same defaults as run-nodes and run-client:
-# 4/1) are passed through to both run-nodes and every run-client invocation,
-# so the clients always dial the same topology the cluster was actually
-# started with. Any other options (--backend, --curve) are passed through
-# unchanged to run-nodes.
-#
-# Every run is a fresh one-off execution (see run-nodes); run-nodes writes
-# the execution ID it used for the coordinator/parties into client-env.sh,
-# and run-client defaults to it from there, so no --execution-id needs to
-# be passed here.
-#
-# Usage: ./run-with-clients <program.stflb> <N> [--client-input-count <n>] [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>]
-#   e.g. ./run-with-clients client_mul.stflb 4 --client-input-count 3 --num-parties 4 --threshold 1
+# Usage: ./run-with-clients <program> [run-nodes options]
+#   e.g. ./run-with-clients client_mul.stflb --num-parties 5 --threshold 1
 
 set -e
 
-usage() { echo "Usage: $0 <program.stflb> <N> [--client-input-count <n>] [--num-parties <n>] [--threshold <t>] [--backend avss|honeybadger] [--curve <curve>]" >&2; exit 1; }
-
-PROGRAM="${1:?$(usage)}"; shift
-N="${1:?$(usage)}"; shift
-
-CLIENT_INPUT_COUNT=1
-NUM_PARTIES=4
-THRESHOLD=1
-REST_COUNT=$#
-i=0
-while [ "$i" -lt "$REST_COUNT" ]; do
-    case "$1" in
-        --client-input-count) CLIENT_INPUT_COUNT="$2"; shift 2; i=$((i + 2)) ;;
-        --num-parties) NUM_PARTIES="$2"; set -- "$@" "$1" "$2"; shift 2; i=$((i + 2)) ;;
-        --threshold) THRESHOLD="$2"; set -- "$@" "$1" "$2"; shift 2; i=$((i + 2)) ;;
-        *) set -- "$@" "$1"; shift; i=$((i + 1)) ;;
-    esac
-done
-
+PROGRAM="${1:?Usage: $0 <program> [run-nodes options]}"; shift
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
-RUN_CLIENT="$DIR/run-client"
+"$DIR/run-nodes" "$PROGRAM" "$@"
 
-"$DIR/run-nodes" "$PROGRAM" --n-input-clients "$N" --client-input-count "$CLIENT_INPUT_COUNT" "$@"
-
-
-# Each client's stdout+stderr (including its "[client slot N] reserving/waiting/
-# submitting" phase markers) is timestamped to the millisecond and captured to
-# its own file, so a slow round (e.g. InputCollection) can be attributed to a
-# phase -- reservation, node mask-share fetch/reconstruction, or the final
-# submit RPC -- instead of only seeing the round's total duration.
-#
-# RUN_TS comes from run-env.sh, written by the run-nodes call above, so this
-# run's client-logs/<RUN_TS>/ shares its timestamp with the same run's
-# logs/<RUN_TS>.txt (written on the *next* run-nodes invocation) and
-# profiles/<RUN_TS>/ (written by get-results) -- all three then identify the
-# same run.
-. "$DIR/run-env.sh"
-CLIENT_LOG_DIR="$DIR/client-logs/$RUN_TS"
-mkdir -p "$CLIENT_LOG_DIR"
-echo "Client logs: $CLIENT_LOG_DIR/client<i>.log"
-
-i=0
-while [ "$i" -lt "$N" ]; do
-    INPUTS=""
-    j=0
-    while [ "$j" -lt "$CLIENT_INPUT_COUNT" ]; do
-        INPUTS="${INPUTS:+$INPUTS,}$i"
-        j=$((j + 1))
-    done
-    CLIENT_ARGS="$INPUTS $((i * CLIENT_INPUT_COUNT))"
-    "$RUN_CLIENT" "$i" $CLIENT_ARGS --num-parties "$NUM_PARTIES" --threshold "$THRESHOLD" --outputs 0 \
-        2>&1 | CLIENT_LOG_FILE="$CLIENT_LOG_DIR/client$i.log" perl -MTime::HiRes=gettimeofday -ne '
-            BEGIN { open($fh, ">", $ENV{CLIENT_LOG_FILE}) or die $!; $fh->autoflush(1); }
-            ($s, $us) = gettimeofday();
-            @t = localtime($s);
-            printf $fh ("%02d:%02d:%02d.%03d %s", $t[2], $t[1], $t[0], $us / 1000, $_);
-            print;
-        ' &
-    echo "Started client $i"
-    i=$((i + 1))
-done
+CLIENT_PIDS=""
+. "$DIR/client-helpers"
+start_clients
+wait_clients
+echo "All clients finished; their logs are in client-logs/$RUN_TS/."

@@ -84,9 +84,9 @@ for i in $(seq 1 $N_ITER); do
     fi
 
     CLIENT_START_TS=$(python3 -c "import time; print(int(time.time()*1000))")
-    { ./run-client 0 0 0; python3 -c "import time; print(int(time.time()*1000))" > "/tmp/client0_end_$$_$i"; } &
+    { ./run-client 0 0; python3 -c "import time; print(int(time.time()*1000))" > "/tmp/client0_end_$$_$i"; } &
     PID0=$!
-    { ./run-client 1 1 1; python3 -c "import time; print(int(time.time()*1000))" > "/tmp/client1_end_$$_$i"; } &
+    { ./run-client 1 1; python3 -c "import time; print(int(time.time()*1000))" > "/tmp/client1_end_$$_$i"; } &
     PID1=$!
     wait $PID0
     wait $PID1
